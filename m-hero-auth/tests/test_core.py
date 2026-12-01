@@ -311,3 +311,21 @@ def test_login_state_fail_has_retry_html(env):
     assert d.status == 400
     assert d.html and "/_auth/login" in d.html
     assert "invalid or expired login state" in d.body
+
+
+def test_public_base_and_cors_on_gateway_host():
+    """New host uses path-prefixed public URL; legacy host keeps configured base_url; CORS allows both origins."""
+    from mhero_auth.core import GATEWAY_HOST, Authenticator, AuthConfig
+    cfg = AuthConfig(app_name="vip", mode="on", issuer="https://sso-m-hero.41box.com",
+                     client_id="id", client_secret="secret", base_url="https://m-hero-vip-alert.41box.com",
+                     session_secret="z" * 48)
+    a = Authenticator(cfg)
+    legacy = R(headers={"host": "m-hero-vip-alert.41box.com"})
+    assert a.public_base(legacy) == "https://m-hero-vip-alert.41box.com"
+    assert a.sso_front(legacy) == "https://sso-m-hero.41box.com"
+    gw = R(headers={"host": GATEWAY_HOST, "x-forwarded-host": GATEWAY_HOST, "x-forwarded-prefix": "/vip", "origin": f"https://{GATEWAY_HOST}"})
+    assert a.public_base(gw) == f"https://{GATEWAY_HOST}/vip"
+    assert a.sso_front(gw) == f"https://{GATEWAY_HOST}/sso"
+    assert a._same_origin(gw) is True
+    assert a._same_origin(R(headers={"origin": "https://m-hero-vip-alert.41box.com"})) is True
+    assert a._same_origin(R(headers={"origin": "https://evil.example"})) is False

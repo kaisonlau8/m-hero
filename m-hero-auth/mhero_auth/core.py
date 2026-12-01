@@ -36,6 +36,18 @@ APP_ID_OF = {"reportdb": "report"}     # app_name used in init_app -> system id
 APP_ROLE_PREFIX = "app-"               # role name = role_prefix + "app-" + id  (mhero-app-report)
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 AUTH_PREFIX = "/_auth"
+
+# Unified after-sales host. Old 41box.com hosts stay valid; see public_base().
+GATEWAY_HOST = "sso-after-sales.m-hero.com"
+GATEWAY_PREFIX = {
+    "hub": "",
+    "vip": "/vip",
+    "district": "/dms",
+    "cleaner": "/timeout",
+    "nss": "/nss",
+    "reportdb": "/report",
+    "ykyd": "",
+}
 # Browsers auto-request these without a page navigation. Treating them as protected
 # would 302 → /_auth/login and overwrite the single OAuth state cookie (mh_*_st),
 # which is the main cause of intermittent "invalid or expired login state".
@@ -427,7 +439,7 @@ class Authenticator:
             if req.method in ("GET", "HEAD") and req.path in BROWSER_PROBE_PATHS:
                 return Decision("deny", 404, body="not found")
             if self.wants_json(req):
-                return Decision("deny", 401, json_body={"error": "unauthorized", "login": self.cfg.base_url + AUTH_PREFIX + "/login"})
+                return Decision("deny", 401, json_body={"error": "unauthorized", "login": self.public_base(req) + AUTH_PREFIX + "/login"})
             nxt = req.path + (("?" + urllib.parse.urlencode(req.query)) if req.query else "")
             return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login?next={urllib.parse.quote(nxt, safe='')}")
         if s.rv and s.rv <= self.cfg.clock() and req.method == "GET" and not self.wants_json(req) \
@@ -467,12 +479,54 @@ class Authenticator:
                             body=f"403 权限不足：{msg}", session=s)
         return Decision("allow", session=s)
 
+
+    def _request_host(self, req: Request) -> str:
+        raw = (req.h("x-forwarded-host") or req.h("host") or "").split(",")[0].strip()
+        return raw.split("/")[0].split(":")[0].lower()
+
+    def _request_prefix(self, req: Request) -> str:
+        raw = (req.h("x-forwarded-prefix") or "").strip()
+        if raw.endswith("/") and raw != "/":
+            raw = raw[:-1]
+        if not raw or raw == "/":
+            return ""
+        if not raw.startswith("/") or raw.startswith("//") or "\\" in raw or ".." in raw or ":" in raw:
+            return ""
+        return raw
+
+    def public_base(self, req: Request) -> str:
+        """Public URL of this app for the current request (legacy host or unified gateway)."""
+        host = self._request_host(req)
+        if host == GATEWAY_HOST:
+            expected = GATEWAY_PREFIX.get(self.cfg.app_name, "")
+            pfx = self._request_prefix(req)
+            if pfx != expected:
+                pfx = expected
+            return f"https://{GATEWAY_HOST}{pfx}"
+        return (self.cfg.base_url or "").rstrip("/")
+
+    def sso_front(self, req: Request) -> str:
+        """Browser-facing Casdoor origin. Token issuer remains cfg.issuer."""
+        if self._request_host(req) == GATEWAY_HOST:
+            return f"https://{GATEWAY_HOST}/sso"
+        return self.cfg.issuer
+
+    def _allowed_origins(self) -> set[str]:
+        out = {f"https://{GATEWAY_HOST}"}
+        for u in (self.cfg.base_url, self.cfg.hub_url, self.cfg.issuer):
+            if not u:
+                continue
+            p = urllib.parse.urlparse(u if "://" in u else "https://" + u)
+            if p.scheme and p.netloc:
+                out.add(f"{p.scheme}://{p.netloc}")
+        return out
+
     def _same_origin(self, req: Request) -> bool:
         sfs = req.h("sec-fetch-site")
         if sfs and sfs not in ("same-origin", "none"):
             return False
         origin = req.h("origin")
-        return not origin or origin.rstrip("/") == self.cfg.base_url
+        return not origin or origin.rstrip("/") in self._allowed_origins()
 
     # -- OIDC plumbing
     def _issuer_back(self) -> str:
@@ -578,8 +632,8 @@ class Authenticator:
         nxt = self._safe_next(req.query.get("next", "/"))
         ck = self._sign({"app": self.cfg.app_name, "st": state, "n": nonce, "next": nxt, "exp": self.cfg.clock() + 600})
         q = urllib.parse.urlencode({"client_id": self.cfg.client_id, "response_type": "code", "scope": "openid profile email",
-                                    "redirect_uri": self.cfg.base_url + AUTH_PREFIX + "/callback", "state": state, "nonce": nonce})
-        return Decision("redirect", 302, location=f"{self.cfg.issuer}/login/oauth/authorize?{q}",
+                                    "redirect_uri": self.public_base(req) + AUTH_PREFIX + "/callback", "state": state, "nonce": nonce})
+        return Decision("redirect", 302, location=f"{self.sso_front(req)}/login/oauth/authorize?{q}",
                         set_cookies=[self._cookie(self.cfg.cookie_name + "_st", ck, 600, AUTH_PREFIX)])
 
     def _fail(self, status: int, msg: str, *, html: str = "") -> Decision:
@@ -630,7 +684,7 @@ class Authenticator:
         try:
             tok = self._http(self._issuer_back() + "/api/login/oauth/access_token", {
                 "grant_type": "authorization_code", "client_id": self.cfg.client_id, "client_secret": self.cfg.client_secret,
-                "code": code, "redirect_uri": self.cfg.base_url + AUTH_PREFIX + "/callback"})
+                "code": code, "redirect_uri": self.public_base(req) + AUTH_PREFIX + "/callback"})
             claims = self.verify_id_token(tok["id_token"], st["n"])
         except Exception as exc:                     # network, signature, claims
             log.warning("mhero_auth[%s] login rejected: %s: %s", self.cfg.app_name, type(exc).__name__, exc)
@@ -668,6 +722,6 @@ class Authenticator:
     def _logout(self, req: Request) -> Decision:
         clear = [self._clear(self.cfg.cookie_name)]
         # end Casdoor SSO session as well, then come back to this app (which will ask for login again)
-        loc = f"{self.cfg.issuer}/api/logout?" + urllib.parse.urlencode(
-            {"post_logout_redirect_uri": self.cfg.base_url + AUTH_PREFIX + "/callback", "client_id": self.cfg.client_id})
+        loc = f"{self.sso_front(req)}/api/logout?" + urllib.parse.urlencode(
+            {"post_logout_redirect_uri": self.public_base(req) + AUTH_PREFIX + "/callback", "client_id": self.cfg.client_id})
         return Decision("redirect", 302, location="/" if req.query.get("sso") == "0" else loc, set_cookies=clear)
