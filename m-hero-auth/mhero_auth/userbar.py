@@ -4,7 +4,7 @@ Framework-neutral: userbar_html(session, cfg, mode) -> str ('' when nothing to s
 of HTML responses when init_app(..., userbar=True) or MHERO_AUTH_USERBAR=1. Other apps can also call it from a template.
 Hidden when auth is off, anonymous, or the caller is a service token / loopback / break-glass.
 
-视觉：桌面是 Ant Design v5 Dropdown（token 值内联为字面量，不依赖宿主页样式/外部文件）。
+视觉：BoardUI 浅色下拉菜单，样式在没有设计系统的宿主页也可用。
 <=860px 只留汉堡按钮，账号设置 / 账号管理 / 退出登录放进右侧抽屉，遮罩与抽屉都有进入和退出过渡。
 图标为内联精简 sprite（仅本条用到的 symbol，id 加 i-ub- 前缀避免与宿主页全量 sprite 撞 id）。
 """
@@ -18,29 +18,42 @@ from .roles import ROLE_LABEL  # noqa: E402  四级角色中文名
 
 _UB_ICONS = ("i-user", "i-caret-down", "i-setting", "i-team", "i-logout")
 
-# Ant Design v5 token 值（字面量）：主色 #1677ff/深 #0958d9、文本 rgba(0,0,0,.88)/.45、
-# 边框 #d9d9d9、分割线 rgba(5,5,5,.06)、圆角 8(下拉)/6(按钮)/4(tag)、antd 卡片与下拉阴影。
-# 断点 860px，与 antd-lite.css 顶栏汉堡一致。抽屉 / 遮罩 300ms，缓动同 Ant Design Drawer。
+# 断点 860px，与 antd-lite.css 顶栏汉堡一致。
 _CSS = """
-#mhero-userbar{position:fixed;top:8px;right:14px;z-index:2147483000;font:14px/1.5714 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei','Helvetica Neue',Helvetica,Arial,sans-serif;color:rgba(0,0,0,.88)}
+#mhero-userbar{
+  --ub-surface:var(--color-background-primary-default,#fff);
+  --ub-text:var(--color-text-primary,#0a0a0a);
+  --ub-muted:var(--color-text-secondary,#737373);
+  --ub-border:var(--color-border-button-default,#ebebeb);
+  --ub-hover:var(--color-dropdown-item-hover-background,#f7f7f7);
+  --ub-accent:var(--color-button-ghost-foreground,#1447e6);
+  --ub-selection:var(--color-notification-information-background,#dbeafe);
+  --ub-radius:var(--radius-2lg,10px);
+  --ub-focus:var(--color-border-focus-ring,#2b7fff);
+  position:fixed;top:8px;right:14px;z-index:2147483000;color:var(--ub-text);
+  font:var(--type-body-medium,500 14px/20px system-ui,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif)
+}
 #mhero-userbar .ai{width:1em;height:1em;fill:currentColor;vertical-align:-.125em;display:inline-block;flex:none}
 #mhero-userbar .hb{display:none}
 #mhero-userbar .mask{display:none}
 #mhero-userbar .who{display:none}
-#mhero-userbar .t{display:inline-flex;gap:8px;align-items:center;background:#fff;border:1px solid #d9d9d9;border-radius:8px;padding:4px 12px;min-height:36px;box-shadow:0 1px 2px 0 rgba(0,0,0,.03),0 1px 6px -1px rgba(0,0,0,.02),0 2px 4px 0 rgba(0,0,0,.02);cursor:pointer;font:inherit;color:rgba(0,0,0,.88);max-width:60vw;white-space:nowrap}
-#mhero-userbar .t:hover,#mhero-userbar.open .t{border-color:#1677ff;color:#1677ff}
-#mhero-userbar .t .ico{width:22px;height:22px;border-radius:50%;background:#e6f4ff;color:#0958d9;display:inline-flex;align-items:center;justify-content:center;flex:none}
+#mhero-userbar .t{display:inline-flex;gap:8px;align-items:center;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--ub-radius);padding:4px 12px;min-height:36px;box-shadow:var(--shadow-xs,0 1px 2px rgb(0 0 0 / .05));cursor:pointer;font:inherit;color:var(--ub-text);max-width:60vw;white-space:nowrap}
+#mhero-userbar.open :is(.t,.hb){background:var(--ub-selection);color:var(--ub-accent)}
+#mhero-userbar :focus-visible{outline:2px solid var(--ub-focus);outline-offset:2px}
+#mhero-userbar .t .ico{width:22px;height:22px;border-radius:50%;background:var(--ub-selection);color:var(--ub-accent);display:inline-flex;align-items:center;justify-content:center;flex:none}
 #mhero-userbar .t .ico .ai{font-size:12px}
 #mhero-userbar .t .n{overflow:hidden;text-overflow:ellipsis;max-width:130px}
-#mhero-userbar .r{background:#fafafa;border:1px solid #d9d9d9;border-radius:4px;padding:0 7px;height:20px;line-height:18px;font-size:12px;color:rgba(0,0,0,.88);display:inline-flex;align-items:center;flex:none;font-weight:400}
-#mhero-userbar .r.ra{background:#e6f4ff;border-color:#91caff;color:#0958d9}
-#mhero-userbar .t .c{color:rgba(0,0,0,.45);font-size:10px}
-#mhero-userbar .dd{display:none;position:absolute;right:0;top:calc(100% + 6px);padding:4px;min-width:190px;background:#fff;border:1px solid rgba(5,5,5,.06);border-radius:8px;box-shadow:0 6px 16px 0 rgba(0,0,0,.08),0 3px 6px -4px rgba(0,0,0,.12),0 9px 28px 8px rgba(0,0,0,.05)}
+#mhero-userbar .r{background:var(--color-badge-neutral-background,#ebebeb);border-radius:999px;padding:0 8px;height:20px;line-height:16px;font-size:12px;color:var(--ub-text);display:inline-flex;align-items:center;flex:none}
+#mhero-userbar .r.ra{background:var(--ub-selection);color:var(--ub-accent)}
+#mhero-userbar .t .c{color:var(--ub-muted);font-size:10px}
+#mhero-userbar .dd{display:none;position:absolute;right:0;top:calc(100% + 6px);padding:8px;min-width:190px;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--radius-2xl,16px);box-shadow:var(--shadow-md,0 2px 6px rgb(0 0 0 / .10))}
 #mhero-userbar:hover .dd,#mhero-userbar.open .dd,#mhero-userbar:focus-within .dd{display:block}
-#mhero-userbar .dd a{display:flex;align-items:center;gap:8px;padding:5px 12px;min-height:32px;border-radius:6px;color:rgba(0,0,0,.88);text-decoration:none;white-space:nowrap;font-size:14px}
-#mhero-userbar .dd a .ai{color:rgba(0,0,0,.45);font-size:14px}
-#mhero-userbar .dd a:hover{background:rgba(0,0,0,.04);color:rgba(0,0,0,.88);text-decoration:none}
-#mhero-userbar .dd hr{border:0;border-top:1px solid rgba(5,5,5,.06);margin:4px 8px}
+#mhero-userbar .dd a{display:flex;align-items:center;gap:8px;padding:5px 12px;min-height:32px;border-radius:var(--ub-radius);color:var(--ub-text);text-decoration:none;white-space:nowrap}
+#mhero-userbar .dd a .ai{color:var(--ub-muted);font-size:14px}
+@media (hover:hover){
+  #mhero-userbar :is(.t,.hb,.dd a):hover{background:var(--ub-hover);text-decoration:none}
+}
+#mhero-userbar .dd hr{border:0;border-top:1px solid var(--ub-border);margin:4px 8px}
 body>.nav{padding-right:220px!important}
 #mhero-userbar .hb-ico{position:relative;display:block;width:18px;height:14px}
 #mhero-userbar .hb-ico::before,#mhero-userbar .hb-ico::after{content:"";position:absolute;left:0;width:18px;height:2px;background:currentColor;border-radius:1px;transition:transform .3s cubic-bezier(.23,1,.32,1),top .3s cubic-bezier(.23,1,.32,1),box-shadow .3s}
@@ -52,11 +65,10 @@ body>.nav{padding-right:220px!important}
   body>.nav{padding-right:64px!important}
   #mhero-userbar{top:calc(8px + env(safe-area-inset-top,0px));right:12px}
   #mhero-userbar .t{display:none}
-  #mhero-userbar .hb{position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;min-height:40px;max-height:40px;padding:0;border:1px solid #d9d9d9;border-radius:8px;background:#fff;color:rgba(0,0,0,.88);cursor:pointer}
-  #mhero-userbar .hb:hover,#mhero-userbar.open .hb{border-color:#1677ff;color:#1677ff}
-  #mhero-userbar .mask{display:block;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:1;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .3s ease,visibility 0s linear .3s}
+  #mhero-userbar .hb{position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;min-height:40px;max-height:40px;padding:0;border:1px solid var(--ub-border);border-radius:var(--ub-radius);background:var(--ub-surface);color:var(--ub-text);cursor:pointer}
+  #mhero-userbar .mask{display:block;position:fixed;inset:0;background:var(--color-overlay,rgba(0,0,0,.45));z-index:1;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .3s ease,visibility 0s linear .3s}
   #mhero-userbar.open .mask{opacity:1;visibility:visible;pointer-events:auto;transition:opacity .3s ease,visibility 0s}
-  #mhero-userbar .dd,#mhero-userbar:hover .dd,#mhero-userbar:focus-within .dd{display:flex;flex-direction:column;position:fixed;top:calc(56px + env(safe-area-inset-top,0px));right:0;bottom:0;left:auto;width:min(300px,82vw);min-width:0;margin:0;padding:12px 8px 16px;border-radius:0;border:0;border-left:1px solid rgba(5,5,5,.06);z-index:2;overflow:auto;transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .3s cubic-bezier(.23,1,.32,1),visibility 0s linear .3s}
+  #mhero-userbar .dd,#mhero-userbar:hover .dd,#mhero-userbar:focus-within .dd{display:flex;flex-direction:column;position:fixed;top:calc(56px + env(safe-area-inset-top,0px));right:0;bottom:0;left:auto;width:min(300px,82vw);min-width:0;margin:0;padding:12px 8px 16px;border-radius:0;border:0;border-left:1px solid var(--ub-border);z-index:2;overflow:auto;transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .3s cubic-bezier(.23,1,.32,1),visibility 0s linear .3s}
   #mhero-userbar.open .dd{transform:translateX(0);visibility:visible;pointer-events:auto;transition:transform .3s cubic-bezier(.23,1,.32,1),visibility 0s}
   #mhero-userbar .who{display:flex;align-items:center;gap:8px;padding:4px 12px 10px;font-weight:600}
   #mhero-userbar .who .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

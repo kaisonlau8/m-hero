@@ -36,3 +36,18 @@ for t in "${TARGETS[@]}"; do
   done
   echo "synced -> $t"
 done
+
+# 静态入口各自发布，只带共享令牌和浅色品牌素材。
+WORKSPACE="$(dirname "$ROOT")"
+BOARDUI_TOKENS="$(sed -n '/^\/\* BEGIN BOARDUI TOKENS \*\/$/,/^\/\* END BOARDUI TOKENS \*\/$/p' "$SRC/antd-lite.css")"
+: "${BOARDUI_TOKENS:?antd-lite.css 中缺少 BoardUI 令牌}"
+for target in m-hero/mhero_district_form/app/static m-hero-store-map m-hero-aftersales-net-com/docs TOP30_cities_map_heat m-hero-pages m-hero-pages/site; do
+  site="$WORKSPACE/$target"
+  [[ -f "$site/index.html" ]] || continue
+  mkdir -p "$site/assets/brand"
+  printf '%s\n' "$BOARDUI_TOKENS" > "$site/assets/boardui-tokens.css"
+  for f in logo-blue.png logo-blue@2x.png favicon.ico; do
+    install -m 644 "$SRC/brand/$f" "$site/assets/brand/$f"
+  done
+  echo "synced -> $site/assets (BoardUI tokens and brand)"
+done

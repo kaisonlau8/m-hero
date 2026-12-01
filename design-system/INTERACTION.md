@@ -36,16 +36,16 @@
 
 ## 触控反馈
 - 全局 `-webkit-tap-highlight-color: transparent`，不再出现浏览器默认蓝色蒙层。
-- 按下反馈：块状可点区浅灰底 `rgba(0,0,0,.06)`，卡片/表格行用 `#f0f0f0`；深色顶栏内改用 `rgba(255,255,255,.12)`；链接按下变 `#0958d9` 并轻微降透明。
+- 按下反馈：块状可点区使用浅灰叠层，卡片/表格行用 `background-primary-active`；深色顶栏内用浅色叠层；链接按下用深一档 accent 并轻微降透明。
 - 按钮沿用 `scale(.97)`，可点卡片 `scale(.98)`；过渡时长走 `--ds-motion-fast`，按下即时生效。
 - hover 背景只写在 `@media (hover:hover)` 内，触屏抬手后不残留。
 - `:focus-visible` 保留 2px 蓝色描边；`:focus:not(:focus-visible)` 清除点按后的焦点环。
 - `prefers-reduced-motion: reduce` 下取消缩放，保留底色/文字反馈；禁用态无按下反馈。
 
 ## 视觉与复用
-- 蓝白 Ant Design，主色 `#1677ff`；图标仅使用本地 sprite，反馈沿用 `feedback.js` 的 message / notification / spin。
+- BoardUI 浅色主题，默认 blue accent（蓝色基础亮阶为 `#3392ff`）。保留 Ant Design 组件 class 和本地 sprite，反馈沿用 `feedback.js` 的 message / notification / spin。
 - 移动端只保留一只汉堡，最右上角 `order:999; margin-left:auto`。
-- 共性样式与增强在 `antd-lite.css` / `cards.js`；业务模板显式指定折叠边界和返回父路由，不猜测业务动作。执行 `bash design-system/sync.sh` 同步副本。
+- 共性样式与增强在 `antd-lite.css` / `cards.js`；业务模板显式指定折叠边界和返回父路由，不猜测业务动作。执行 `bash design-system/sync.sh` 同步副本和独立站的 `assets/boardui-tokens.css`。
 
 ## 验收
 - 每个 GET 页面及真实参数详情在 1280 / 390 宽检查：默认折叠、展开后数据完整、计数、筛选摘要、表头及卡片字段、返回目标、关闭热区、链接提示、唯一汉堡、无横向页面溢出。

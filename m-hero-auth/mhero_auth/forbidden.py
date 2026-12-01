@@ -1,8 +1,8 @@
-"""友好的 403 页面（账号没有开通本系统）：Ant Design v5 风格，自包含（内联精简样式 + 图标 sprite），手机友好。
+"""友好的 403 页面（账号没有开通本系统）：BoardUI 浅色，自包含，手机友好。
 
 render_no_access(name, system_label, hub_url, logout_url, ds_dir=None) -> str
 reportdb 带有同一份拷贝（读取自己的 assets/ds）；改这里请同步 mhero_district_form/reportdb/forbidden_page.py。
-品牌：Ant Design 蓝。logo / favicon 从 ds/brand/ 读取并内联为 data URI（页面自包含，不依赖静态路由）。
+logo / favicon 从 ds/brand/ 读取并内联为 data URI。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 from functools import lru_cache
 from html import escape
 from pathlib import Path
+from .ds import css
 
 DEFAULT_HUB_URL = "https://oa-m-hero.41box.com/"
 _ICONS = ("i-lock", "i-home", "i-logout", "i-user")
@@ -40,28 +41,18 @@ def _brand_datauri(ds_dir: str, name: str) -> str:
 
 
 _CSS = """
-*{box-sizing:border-box}
-html,body{margin:0;padding:0;touch-action:manipulation}
-body{min-height:100vh;background:#f5f5f5;color:rgba(0,0,0,.88);font:14px/1.5714 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei','Helvetica Neue',Helvetica,Arial,sans-serif;
-display:flex;align-items:center;justify-content:center;padding:24px 16px}
-.ai{width:1em;height:1em;fill:currentColor;vertical-align:-.125em;display:inline-block;flex:none}
-.card{width:100%;max-width:520px;background:#fff;border-radius:8px;padding:40px 32px 32px;text-align:center;
-box-shadow:0 1px 2px 0 rgba(0,0,0,.03),0 1px 6px -1px rgba(0,0,0,.02),0 2px 4px 0 rgba(0,0,0,.02)}
+body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px}
+.card{width:100%;max-width:520px;padding:32px;text-align:center}
 .logo{height:28px;width:auto;display:block;margin:0 auto 20px}
-.ico{width:72px;height:72px;border-radius:50%;background:#fffbe6;color:#faad14;display:inline-flex;align-items:center;justify-content:center;font-size:36px}
-h1{font-size:24px;line-height:1.35;font-weight:600;margin:20px 0 8px}
-.sub{color:rgba(0,0,0,.65);margin:0 0 4px;word-break:break-word}
-.hint{color:rgba(0,0,0,.45);font-size:13px;margin:0 0 28px}
-.who{display:inline-flex;align-items:center;gap:6px;background:#fafafa;border:1px solid #f0f0f0;border-radius:6px;padding:2px 10px;margin:12px 0 16px;color:rgba(0,0,0,.88);max-width:100%}
+.ico{width:64px;height:64px;border-radius:var(--radius-2xl);background:var(--ant-warning-bg);color:var(--ant-warning-text);display:inline-flex;align-items:center;justify-content:center;font-size:32px}
+h1{font:var(--type-title-1);margin:16px 0 8px}
+.sub{color:var(--color-text-secondary);margin:0 0 4px;word-break:break-word}
+.hint{color:var(--color-text-secondary);font:var(--type-body-2);margin:0 0 24px}
+.who{display:inline-flex;align-items:center;gap:8px;background:var(--color-background-secondary-default);border-radius:var(--radius-full);padding:4px 12px;margin:12px 0 16px;max-width:100%}
 .who span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .act{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:40px;min-width:132px;padding:0 20px;border-radius:6px;border:1px solid #d9d9d9;
-background:#fff;color:rgba(0,0,0,.88);font-size:15px;text-decoration:none;cursor:pointer;transition:all .2s}
-.btn:hover{color:#4096ff;border-color:#4096ff}
-.btn.p{background:#1677ff;border-color:#1677ff;color:#fff;box-shadow:0 2px 0 rgba(5,145,255,.1)}
-.btn.p:hover{background:#4096ff;border-color:#4096ff;color:#fff}
-.btn:focus-visible{outline:4px solid rgba(5,145,255,.3);outline-offset:1px}
-@media (max-width:480px){.card{padding:32px 20px 24px}h1{font-size:20px}.act{flex-direction:column}.btn{width:100%;height:44px}}
+.act .btn{min-width:132px}
+@media (max-width:480px){.card{padding:24px 16px}h1{font:var(--type-title-2)}.act{flex-direction:column}.act .btn{width:100%;min-height:44px}}
 """
 
 
@@ -77,8 +68,8 @@ def render_no_access(name: str, system_label: str, hub_url: str, logout_url: str
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">'
         '<title>没有访问权限</title><meta name="robots" content="noindex">'
-        f'{fav_html}<meta name="theme-color" content="#1677ff">'
-        f'<style>{_CSS}</style></head><body>{_sprite(ds_dir)}'
+        f'{fav_html}<meta name="theme-color" content="#ffffff">'
+        f'<style>{css()}{_CSS}</style></head><body>{_sprite(ds_dir)}'
         '<main class="card" role="main" data-mhero-403="1">'
         f'{logo_html}'
         '<div class="ico"><svg class="ai" aria-hidden="true"><use href="#i-lock"/></svg></div>'
@@ -87,6 +78,6 @@ def render_no_access(name: str, system_label: str, hub_url: str, logout_url: str
         f'<p class="sub">你还没有被授权使用「{escape(system_label)}」。</p>'
         '<p class="hint">如需使用，请联系管理员开通；也可以先回到黄页，使用你已开通的系统。</p>'
         '<div class="act">'
-        f'<a class="btn p" id="back-hub" href="{escape(hub_url, quote=True)}"><svg class="ai" aria-hidden="true"><use href="#i-home"/></svg>返回黄页</a>'
+        f'<a class="btn p btn-primary" id="back-hub" href="{escape(hub_url, quote=True)}"><svg class="ai" aria-hidden="true"><use href="#i-home"/></svg>返回黄页</a>'
         f'<a class="btn" id="logout-link" href="{escape(logout_url, quote=True)}"><svg class="ai" aria-hidden="true"><use href="#i-logout"/></svg>退出登录</a>'
         '</div></main><script>(function(){if(window.__dsZoomGuard)return;window.__dsZoomGuard=1;var l=0;function p(e){if(e.cancelable)e.preventDefault()}document.addEventListener("gesturestart",p,{passive:false});document.addEventListener("gesturechange",p,{passive:false});document.addEventListener("touchend",function(e){var t=e.target;if(t&&t.closest&&t.closest("input,select,textarea,label,[contenteditable]"))return;var n=Date.now();if(l&&n-l<300){if(e.cancelable)e.preventDefault();l=0;return}l=n},{passive:false})})();</script></body></html>')

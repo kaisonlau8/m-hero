@@ -19,6 +19,7 @@ def load_hub(monkeypatch, tmp_path, require_app=False):
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     m._port_open = lambda *a, **k: True
+    m._http_ok = lambda *a, **k: True
     fake = FakeCasdoor()
     fake.seed("alice", "admin"); fake.seed("bob", "supervisor", ["report", "hub"])
     svc = AccountService(fake, audit_path=str(tmp_path / "a.log"), revoke_path=str(tmp_path / "rv.json"), secret="k" * 32)
@@ -111,14 +112,16 @@ def test_cards_filtered_only_when_flag_on(monkeypatch, tmp_path):
     assert "NSS 问卷提醒" in html                                    # flag off: unchanged behaviour
     m, fake, svc = load_hub(monkeypatch, tmp_path, require_app=True)
     html = client(m, "bob", "supervisor", ["report", "hub"]).get("/", base_url="http://hub.test").get_data(as_text=True)
-    assert "区域报表" in html and "NSS 问卷提醒" not in html and "VIP 保养提醒" not in html
+    assert 'data-id="report"' in html and 'data-id="store_map"' in html
+    assert 'data-id="nss"' not in html and 'data-id="vip"' not in html
     api = client(m, "bob", "supervisor", ["report", "hub"]).get("/api/status", base_url="http://hub.test").get_json()
-    assert [s["id"] for s in api["services"]] == ["report"]
+    # 售后网点地图是登录即可见的公共入口；需要授权的系统仍只展示区域报表。
+    assert [s["id"] for s in api["services"]] == ["report", "store_map"]
     html = client(m, "alice", "admin", [], ga=True).get("/", base_url="http://hub.test").get_data(as_text=True)
     assert "NSS 问卷提醒" in html and "账号管理" in html
     html = client(m, "bob", "supervisor", ["report", "hub"]).get("/", base_url="http://hub.test").get_data(as_text=True)
     assert 'id="accounts-link"' not in html
-    r = client(m, "carol", "supervisor", ["report"]).get("/", base_url="http://hub.test")        # report only: the 黄页 opens, shows only 报表
+    r = client(m, "carol", "supervisor", ["report"]).get("/", base_url="http://hub.test")
     assert r.status_code == 200 and "区域报表" in r.get_data(as_text=True) and "NSS 问卷提醒" not in r.get_data(as_text=True)
     r = client(m, "dave", "supervisor", []).get("/", base_url="http://hub.test")                 # no system at all
     assert r.status_code == 403
