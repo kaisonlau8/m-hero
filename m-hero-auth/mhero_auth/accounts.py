@@ -205,7 +205,7 @@ class AccountService:
         if role and role not in _roles.ROLES:
             self._deny(actor, "set_app_role", name, "角色必须是 超级管理员 / 只读管理员 / 督导 / 用户 之一，或留空跟随统一身份")
         if not self.overrides_path:
-            self._deny(actor, "set_app_role", name, "未配置 MHERO_AUTH_ROLE_OVERRIDES_FILE，无法保存系统角色")
+            self._deny(actor, "set_app_role", name, "未配置系统角色存储路径，暂时无法保存系统角色，请联系管理员")
         t = self._find(self.snapshot(), name)
         if t["level"] == "admin":
             self._deny(actor, "set_app_role", name, "全局超级管理员在所有系统都是超级管理员，不能单独设置")

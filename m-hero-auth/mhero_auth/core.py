@@ -31,7 +31,7 @@ from .roles import RANK as ROLE_LEVEL, LEVEL_ROLE_SUFFIX, SUFFIX_LEVEL, effectiv
 # mhero-app-X, or is a global admin (mhero-admin). Enforced only when MHERO_AUTH_REQUIRE_APP=1 (default OFF).
 APP_IDS = ("report", "nss", "accident", "vip", "district", "cleaner", "contacts", "groups", "hub")
 APP_LABEL = {"report": "区域报表", "nss": "NSS 问卷提醒", "accident": "事故车提醒", "vip": "VIP 保养提醒",
-             "district": "DMS 爬取控制台", "cleaner": "超时机器人统计", "contacts": "猛士联络人",
+             "district": "DMS 数据同步控制台", "cleaner": "超时机器人统计", "contacts": "猛士联络人",
              "groups": "门店与用户分群", "hub": "控制台黄页"}
 APP_ID_OF = {"reportdb": "report"}     # app_name used in init_app -> system id
 APP_ROLE_PREFIX = "app-"               # role name = role_prefix + "app-" + id  (mhero-app-report)
@@ -652,8 +652,8 @@ class Authenticator:
             "<!doctype html><meta charset=utf-8><meta name='viewport' content='width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover'><title>登录已失效</title>"
             "<body style='font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;line-height:1.6'>"
             "<h1 style='font-size:1.25rem'>登录状态已失效</h1>"
-            "<p>可能是登录页停留过久、重复打开了登录页，或浏览器自动请求了图标覆盖了登录凭证。"
-            "请重新登录，不要刷新当前这个回调地址。</p>"
+            "<p>可能是登录页停留时间过长，或同时打开了多个登录页面。"
+            "请点击下方链接重新登录，无需刷新当前页面。</p>"
             f"<p><a href='{login}'>重新登录</a></p>"
             "<script>(function(){if(window.__dsZoomGuard)return;window.__dsZoomGuard=1;var l=0;"
             "function p(e){if(e.cancelable)e.preventDefault()}"

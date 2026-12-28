@@ -5,7 +5,9 @@ import pytest
 from fakes import FakeCasdoor
 from mhero_auth.accounts import AccountService
 
-HUB = Path(__file__).resolve().parents[2] / "m-hero-hub" / "app.py"
+_HERE = Path(__file__).resolve()
+HUB = next((p / "m-hero-hub" / "app.py" for p in (_HERE.parents[2], _HERE.parents[3]) if (p / "m-hero-hub" / "app.py").exists()),
+           _HERE.parents[2] / "m-hero-hub" / "app.py")
 SECRET = "s" * 40
 PW = "Abcdef12345x"
 

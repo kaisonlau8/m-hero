@@ -3,7 +3,8 @@
 Covers Flask + FastAPI adapters end to end (login page redirect -> Casdoor password login -> code -> JWKS-verified
 ID token -> role from Casdoor role membership -> cookie -> protected page / 403 for supervisor POST -> logout)."""
 import json, os, urllib.parse as up
-import pytest, requests
+import pytest
+requests = pytest.importorskip("requests")
 
 D = os.environ.get("CASDOOR_DEV_DIR", "/workspace/casdoor-dev")
 B = "http://127.0.0.1:18000"

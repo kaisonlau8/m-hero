@@ -306,10 +306,13 @@ def test_favicon_next_sanitized(env):
 
 
 def test_login_state_fail_has_retry_html(env):
+    from mhero_auth.core import APP_LABEL
+    assert APP_LABEL["district"] == "DMS 数据同步控制台"
     a = mk(env)
     d = a._callback(R(path="/_auth/callback", query={"code": "c", "state": "x"}))
     assert d.status == 400
     assert d.html and "/_auth/login" in d.html
+    assert "回调地址" not in d.html and "图标覆盖" not in d.html
     assert "invalid or expired login state" in d.body
 
 

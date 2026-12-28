@@ -1,7 +1,8 @@
 """Real Casdoor (throwaway dev instance on :18100 prepared by deploy/casdoor_accounts_bootstrap.py): admin API client,
 org scoping, forced password change at first login, per-system role -> ID-token claim -> mhero_auth access decision."""
 import json, os, time, urllib.parse as up
-import pytest, requests
+import pytest
+requests = pytest.importorskip("requests")
 
 D = os.environ.get("CASDOOR_DEV3_DIR", "/workspace/casdoor-dev3")
 B = "http://127.0.0.1:18100"
