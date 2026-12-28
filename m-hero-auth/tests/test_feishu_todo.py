@@ -18,7 +18,9 @@ from mhero_auth.feishu_todo import (
     FeishuTodoResult,
     from_env,
     make_client_token,
+    normalize_todo_config,
     parse_due_ms,
+    should_create_todo,
 )
 
 
@@ -370,3 +372,60 @@ def test_from_env_resolution(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CONTACTS_FEISHU_APP_SECRET", "sec_contacts")
     c3 = from_env("CONTACTS_", dry_run=True)
     assert c3 is not None and c3.app_id == "cli_contacts" and c3.dry_run is True
+
+
+def test_normalize_todo_config_and_should_create_todo():
+    # 默认值
+    assert normalize_todo_config() == {"todo_for_supervisor": True, "todo_for_store": True}
+    assert normalize_todo_config(None, default_supervisor=False, default_store=True) == {
+        "todo_for_supervisor": False,
+        "todo_for_store": True,
+    }
+    assert normalize_todo_config("invalid", default_supervisor=True, default_store=False) == {
+        "todo_for_supervisor": True,
+        "todo_for_store": False,
+    }
+
+    # 字符串与布尔解析
+    assert normalize_todo_config({"todo_for_supervisor": "0", "todo_for_store": "1"}) == {
+        "todo_for_supervisor": False,
+        "todo_for_store": True,
+    }
+    assert normalize_todo_config({"todo_for_supervisor": "false", "todo_for_store": "true"}) == {
+        "todo_for_supervisor": False,
+        "todo_for_store": True,
+    }
+    assert normalize_todo_config({"todo_for_supervisor": "off", "todo_for_store": "on"}) == {
+        "todo_for_supervisor": False,
+        "todo_for_store": True,
+    }
+    assert normalize_todo_config({"todo_for_supervisor": "YES", "todo_for_store": "no"}) == {
+        "todo_for_supervisor": True,
+        "todo_for_store": False,
+    }
+    assert normalize_todo_config({"todo_for_supervisor": False, "todo_for_store": True}) == {
+        "todo_for_supervisor": False,
+        "todo_for_store": True,
+    }
+
+    # 角色判定
+    assert should_create_todo("supervisor", None) is True
+    assert should_create_todo("store", None) is True
+
+    store_only = {"todo_for_supervisor": False, "todo_for_store": True}
+    for r in ("store", "STORE", "service_manager", "manager"):
+        assert should_create_todo(r, store_only) is True
+    for r in ("supervisor", "SUPERVISOR", "admin", "national"):
+        assert should_create_todo(r, store_only) is False
+    assert should_create_todo("other_role", store_only) is True
+
+    sup_only = {"todo_for_supervisor": True, "todo_for_store": False}
+    for r in ("supervisor", "admin", "national"):
+        assert should_create_todo(r, sup_only) is True
+    for r in ("store", "service_manager", "manager"):
+        assert should_create_todo(r, sup_only) is False
+    assert should_create_todo("other_role", sup_only) is True
+
+    both_off = {"todo_for_supervisor": False, "todo_for_store": False}
+    for r in ("supervisor", "admin", "national", "store", "service_manager", "manager", "other_role"):
+        assert should_create_todo(r, both_off) is False

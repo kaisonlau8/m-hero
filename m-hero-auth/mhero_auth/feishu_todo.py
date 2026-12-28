@@ -36,6 +36,10 @@ _TOKEN_EXPIRED_CODES = frozenset({99991661, 99991663, 99991664})
 _PERMISSION_DENIED_CODE = 99991672
 _NOT_FOUND_CODES = frozenset({1470404})
 _DISABLED_ENV_VALUES = frozenset({"0", "false", "off", "no"})
+_TRUE_STR_VALUES = frozenset({"1", "true", "on", "yes", "y", "t"})
+_FALSE_STR_VALUES = frozenset({"0", "false", "off", "no", "n", "f", ""})
+_STORE_ROLES = frozenset({"store", "service_manager", "manager"})
+_SUPERVISOR_ROLES = frozenset({"supervisor", "admin", "national"})
 
 _SCOPE_TOKEN_RE = re.compile(r"\b[a-z][a-z0-9_-]*:[a-z0-9_.-]+(?::[a-z0-9_.-]+)?\b")
 _CN_DATE_RE = re.compile(r"^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$")
@@ -725,6 +729,51 @@ class FeishuTodoClient:
             reminder_minutes=reminder_minutes,
             follower_open_ids=follower_open_ids,
         )
+
+
+def _parse_bool_flag(value: Any, default: bool) -> bool:
+    if value is None:
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    raw = str(value).strip().lower()
+    if raw in _TRUE_STR_VALUES:
+        return True
+    if raw in _FALSE_STR_VALUES:
+        return False
+    return bool(default)
+
+
+def normalize_todo_config(
+    raw: Any = None,
+    *,
+    default_supervisor: bool = True,
+    default_store: bool = True,
+) -> dict[str, bool]:
+    """标准化各系统统一的飞书待办创建对象配置。
+
+    返回 ``{"todo_for_supervisor": bool, "todo_for_store": bool}``。
+    """
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "todo_for_supervisor": _parse_bool_flag(src.get("todo_for_supervisor"), default_supervisor),
+        "todo_for_store": _parse_bool_flag(src.get("todo_for_store"), default_store),
+    }
+
+
+def should_create_todo(role: str, config: dict[str, bool] | None) -> bool:
+    """按收信人角色与配置判断是否应为其创建/更新飞书待办。"""
+    if config is None:
+        return True
+    cfg = normalize_todo_config(config)
+    norm = str(role or "").strip().lower()
+    if norm in _STORE_ROLES:
+        return cfg["todo_for_store"]
+    if norm in _SUPERVISOR_ROLES:
+        return cfg["todo_for_supervisor"]
+    return bool(cfg["todo_for_supervisor"] or cfg["todo_for_store"])
 
 
 def from_env(
