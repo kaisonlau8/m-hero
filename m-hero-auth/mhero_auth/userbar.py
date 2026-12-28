@@ -30,14 +30,14 @@ _CSS = """
   --ub-selection:var(--color-notification-information-background,#dbeafe);
   --ub-radius:var(--radius-2lg,10px);
   --ub-focus:var(--color-border-focus-ring,#2b7fff);
-  position:fixed;top:8px;right:14px;z-index:2147483000;color:var(--ub-text);
+  position:fixed;top:max(5px,calc((var(--ant-header-height,46px) - 36px) / 2));right:14px;z-index:2147483000;color:var(--ub-text);
   font:var(--type-body-medium,500 14px/20px system-ui,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif)
 }
-#mhero-userbar .ai{width:1em;height:1em;fill:currentColor;vertical-align:-.125em;display:inline-block;flex:none}
+#mhero-userbar .ai{width:1em;height:1em;fill:currentColor;display:block;flex:none}
 #mhero-userbar .hb{display:none}
 #mhero-userbar .mask{display:none}
 #mhero-userbar .who{display:none}
-#mhero-userbar .t{display:inline-flex;gap:8px;align-items:center;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--ub-radius);padding:4px 12px;min-height:36px;box-shadow:var(--shadow-xs,0 1px 2px rgb(0 0 0 / .05));cursor:pointer;font:inherit;color:var(--ub-text);max-width:60vw;white-space:nowrap}
+#mhero-userbar .t{display:inline-flex;gap:8px;align-items:center;justify-content:center;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--ub-radius);padding:0 12px;height:36px;line-height:1;box-shadow:var(--shadow-xs,0 1px 2px rgb(0 0 0 / .05));cursor:pointer;font:inherit;color:var(--ub-text);max-width:60vw;white-space:nowrap}
 #mhero-userbar.open :is(.t,.hb){background:var(--ub-selection);color:var(--ub-accent)}
 #mhero-userbar :focus-visible{outline:2px solid var(--ub-focus);outline-offset:2px}
 #mhero-userbar .t .ico{width:22px;height:22px;border-radius:50%;background:var(--ub-selection);color:var(--ub-accent);display:inline-flex;align-items:center;justify-content:center;flex:none}
