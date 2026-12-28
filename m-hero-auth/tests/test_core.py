@@ -329,3 +329,14 @@ def test_public_base_and_cors_on_gateway_host():
     assert a._same_origin(gw) is True
     assert a._same_origin(R(headers={"origin": "https://m-hero-vip-alert.41box.com"})) is True
     assert a._same_origin(R(headers={"origin": "https://evil.example"})) is False
+
+
+def test_public_base_accident_on_gateway_host():
+    from mhero_auth.core import GATEWAY_HOST, GATEWAY_PREFIX, Authenticator, AuthConfig
+    assert GATEWAY_PREFIX["accident"] == "/accident"
+    cfg = AuthConfig(app_name="accident", mode="on", issuer="https://sso-m-hero.41box.com",
+                     client_id="id", client_secret="secret", base_url=f"https://{GATEWAY_HOST}/accident",
+                     session_secret="z" * 48)
+    a = Authenticator(cfg)
+    gw = R(headers={"host": GATEWAY_HOST, "x-forwarded-host": GATEWAY_HOST, "x-forwarded-prefix": "/accident"})
+    assert a.public_base(gw) == f"https://{GATEWAY_HOST}/accident"

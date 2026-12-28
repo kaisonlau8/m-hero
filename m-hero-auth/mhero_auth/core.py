@@ -47,6 +47,7 @@ GATEWAY_PREFIX = {
     "nss": "/nss",
     "reportdb": "/report",
     "contacts": "/contacts",
+    "accident": "/accident",
     "ykyd": "",
 }
 # Browsers auto-request these without a page navigation. Treating them as protected
