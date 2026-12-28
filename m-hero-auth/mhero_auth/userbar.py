@@ -36,18 +36,19 @@ _CSS = """
 #mhero-userbar .hb{display:none}
 #mhero-userbar .mask{display:none}
 #mhero-userbar .who{display:none}
-#mhero-userbar .t{display:inline-flex;gap:8px;align-items:center;justify-content:center;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--ub-radius);padding:0 12px;height:36px;line-height:1;box-shadow:var(--shadow-xs,0 1px 2px rgb(0 0 0 / .05));cursor:pointer;font:inherit;color:var(--ub-text);max-width:60vw;white-space:nowrap}
+#mhero-userbar .t{display:inline-flex;gap:8px;align-items:center;justify-content:center;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--ub-radius);padding:0 10px 0 12px;height:36px;line-height:1;box-shadow:var(--shadow-xs,0 1px 2px rgb(0 0 0 / .05));cursor:pointer;font:inherit;color:var(--ub-text);max-width:60vw;white-space:nowrap}
 #mhero-userbar.open :is(.t,.hb){background:var(--ub-selection);color:var(--ub-accent)}
 #mhero-userbar :focus,#mhero-userbar :focus-visible{outline:0 none!important;outline-width:0!important;outline-offset:0!important}
 #mhero-userbar .t .ico{width:22px;height:22px;border-radius:50%;background:var(--ub-selection);color:var(--ub-accent);display:inline-flex;align-items:center;justify-content:center;flex:none}
 #mhero-userbar .t .ico .ai{font-size:12px}
-#mhero-userbar .t .n{overflow:hidden;text-overflow:ellipsis;max-width:130px}
-#mhero-userbar .r{background:var(--color-badge-neutral-background,#ebebeb);border-radius:999px;padding:0 8px;height:20px;line-height:16px;font-size:12px;color:var(--ub-text);display:inline-flex;align-items:center;flex:none}
+#mhero-userbar .t .n{overflow:hidden;text-overflow:ellipsis;max-width:130px;line-height:1.2}
+#mhero-userbar .r{background:var(--color-badge-neutral-background,#ebebeb);border-radius:999px;padding:0 9px;height:22px;line-height:1;font-size:12px;color:var(--ub-text);display:inline-flex;align-items:center;justify-content:center;flex:none}
 #mhero-userbar .r.ra{background:var(--ub-selection);color:var(--ub-accent)}
-#mhero-userbar .t .c{color:var(--ub-muted);font-size:10px}
-#mhero-userbar .dd{display:none;position:absolute;right:0;top:calc(100% + 6px);padding:8px;min-width:190px;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--radius-2xl,16px);box-shadow:var(--shadow-md,0 2px 6px rgb(0 0 0 / .10))}
+#mhero-userbar .t .c{color:var(--ub-muted);font-size:14px;transition:transform .2s cubic-bezier(.23,1,.32,1),color .15s ease}
+#mhero-userbar.open .t .c{transform:rotate(180deg);color:var(--ub-accent)}
+#mhero-userbar .dd{display:none;position:absolute;right:0;top:calc(100% + 6px);padding:6px;min-width:196px;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--radius-2xl,16px);box-shadow:var(--shadow-md,0 2px 6px rgb(0 0 0 / .10))}
 #mhero-userbar:hover .dd,#mhero-userbar.open .dd,#mhero-userbar:focus-within .dd{display:block}
-#mhero-userbar .dd a{display:flex;align-items:center;gap:8px;padding:5px 12px;min-height:32px;border-radius:var(--ub-radius);color:var(--ub-text);text-decoration:none;white-space:nowrap}
+#mhero-userbar .dd a{display:flex;align-items:center;gap:8px;padding:7px 12px;min-height:36px;line-height:1.35;border-radius:var(--ub-radius);color:var(--ub-text);text-decoration:none;white-space:nowrap}
 #mhero-userbar .dd a .ai{color:var(--ub-muted);font-size:14px}
 @media (hover:hover){
   #mhero-userbar :is(.t,.hb,.dd a):hover{background:var(--ub-hover);text-decoration:none}
