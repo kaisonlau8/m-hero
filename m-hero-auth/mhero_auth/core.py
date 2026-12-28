@@ -29,9 +29,10 @@ log = logging.getLogger("mhero_auth")
 from .roles import RANK as ROLE_LEVEL, LEVEL_ROLE_SUFFIX, SUFFIX_LEVEL, effective_role  # noqa: E402
 # Per-system access (2026-10-10): Casdoor roles `mhero-app-<id>`. An account may enter system X iff it has
 # mhero-app-X, or is a global admin (mhero-admin). Enforced only when MHERO_AUTH_REQUIRE_APP=1 (default OFF).
-APP_IDS = ("report", "nss", "accident", "vip", "district", "cleaner", "contacts", "hub")
+APP_IDS = ("report", "nss", "accident", "vip", "district", "cleaner", "contacts", "groups", "hub")
 APP_LABEL = {"report": "区域报表", "nss": "NSS 问卷提醒", "accident": "事故车提醒", "vip": "VIP 保养提醒",
-             "district": "DMS 爬取控制台", "cleaner": "超时机器人统计", "contacts": "猛士联络人", "hub": "控制台黄页"}
+             "district": "DMS 爬取控制台", "cleaner": "超时机器人统计", "contacts": "猛士联络人",
+             "groups": "门店与用户分群", "hub": "控制台黄页"}
 APP_ID_OF = {"reportdb": "report"}     # app_name used in init_app -> system id
 APP_ROLE_PREFIX = "app-"               # role name = role_prefix + "app-" + id  (mhero-app-report)
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -47,6 +48,7 @@ GATEWAY_PREFIX = {
     "nss": "/nss",
     "reportdb": "/report",
     "contacts": "/contacts",
+    "groups": "/segments",
     "accident": "/accident",
     "ykyd": "",
 }
