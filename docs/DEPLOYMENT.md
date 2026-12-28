@@ -12,6 +12,7 @@
 | 超时机器人统计 | 127.0.0.1:5001 | store-timeout-cleaner |
 | 控制台黄页 | 127.0.0.1:9004 | m-hero-hub |
 | NSS 问卷提醒 | 127.0.0.1:9005 | m-hero-nss-questionnaire |
+| 猛士联络人 | 127.0.0.1:9015 | m-hero-contacts（或统一网关 `/contacts/`） |
 
 仓库内 `deploy/*.yml.example` 的 `hostname` 使用占位符 `<your-hostname>`。
 

@@ -10,7 +10,8 @@
 | m-hero-store-timeout-audit | **已下线** | 原依赖 feishu-bitable-middleware | — | — |
 | store-timeout-cleaner | Python / Flask | scrm-api（接口文档 / 可回读其 `.env`） | 企微 SCRM 生产 OpenAPI | — |
 | m-hero-hub | Python / Flask | 无代码依赖，仅链接各控制台 URL | Cloudflare Tunnel | — |
-| NSS_Questionnaire_Reminder | Python / Flask | — | 飞书多维表 / HeroClaw | — |
+| NSS_Questionnaire_Reminder | Python / Flask | m-hero-contacts | 飞书 HeroClaw | — |
+| m-hero-contacts | Python / Flask | — | 飞书 HeroClaw（手机号解析 open_id） | `store_directory.json` / `:9015` |
 | m-hero-assistant-app | **已下线** | — | 原飞书 HeroClaw 应用消息 | — |
 | scrm-api | 文档仓（无服务） | — | 企微 SCRM 生产 OpenAPI | — |
 

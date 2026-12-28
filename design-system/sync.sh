@@ -16,6 +16,7 @@ TARGETS=(
   "$ROOT/m-hero-vip-custom-alert/ds"
   "$ROOT/store-timeout-cleaner/ds"
   "$ROOT/accident-vehicle-reminder/static/ds"
+  "$ROOT/m-hero-contacts/ds"
 )
 
 BRAND_FILES="logo-white.png logo-white@2x.png logo-blue.png logo-blue@2x.png favicon.ico icon-16.png icon-32.png icon-48.png icon-180.png icon-192.png icon-512.png"

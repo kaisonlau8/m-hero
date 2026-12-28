@@ -28,6 +28,7 @@
 | `store-timeout-cleaner/` | `:5001` | 超时机器人统计（SCRM 00:00 / 12:00） | 不用 |
 | `m-hero-hub/` | `:9004` | 控制台黄页 | 不用 |
 | `NSS_Questionnaire_Reminder/` | `:9005` | NSS 问卷提醒 09:00 | 不用 |
+| `m-hero-contacts/` | `:9015` | 猛士联络人（特约店与督导/售后负责人主数据） | 不用 |
 | `assistant_APP_Analysis/` | — | **已下线**（原 `:9006`，18:00 日报） | 不用 |
 | `scrm-api/` | — | 企微 SCRM OpenAPI 文档（只对接生产） | 不用 |
 | `feishu-bitable-middleware` | 软链 | 原审计依赖的中间件 | 不用 |

@@ -26,6 +26,7 @@
 | [store-timeout-cleaner](https://github.com/kaisonlau8/store-timeout-cleaner) | [README](store-timeout-cleaner/README.md) | — |
 | [m-hero-hub](https://github.com/kaisonlau8/m-hero-hub) | [README](m-hero-hub/README.md) | — |
 | [NSS_Questionnaire_Reminder](https://github.com/kaisonlau8/NSS_Questionnaire_Reminder) | [README](NSS_Questionnaire_Reminder/README.md) | — |
+| [m-hero-contacts](https://github.com/kaisonlau8/m-hero-contacts) | [README](m-hero-contacts/README.md) | 猛士联络人（取代原飞书多维表格联系人主数据） |
 | [m-hero-assistant-app](https://github.com/kaisonlau8/m-hero-assistant-app) | [README](assistant_APP_Analysis/README.md) | **已下线** |
 | [scrm-api](https://github.com/kaisonlau8/scrm-api) | [README](scrm-api/README.md) | [定开](scrm-api/docs/custom-openapi.md) · [基线](scrm-api/docs/baseline-openapi.md) |
 | feishu-bitable-middleware（软链） | 见原仓库 | 原门店审计依赖的本地中间件包 |
@@ -42,6 +43,7 @@
 | 超时机器人统计 | `http://127.0.0.1:5001` | store-timeout-cleaner |
 | 控制台黄页 | `http://127.0.0.1:9004` | m-hero-hub |
 | NSS 问卷提醒 | `http://127.0.0.1:9005` | NSS_Questionnaire_Reminder |
+| 猛士联络人 | `http://127.0.0.1:9015` | m-hero-contacts |
 
 ## 项目依赖关系（简图）
 
