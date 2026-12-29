@@ -53,8 +53,17 @@ _CSS = """
 @media (hover:hover){
   #mhero-userbar :is(.t,.hb,.dd a):hover{background:var(--ub-hover);text-decoration:none}
 }
+#mhero-userbar .dd::before{content:"";position:absolute;left:0;right:0;top:-8px;height:8px}
 #mhero-userbar .dd hr{border:0;border-top:1px solid var(--ub-border);margin:4px 8px}
-body>.nav{padding-right:220px!important}
+body:has(> #mhero-userbar:not(.ub-docked))>.nav{padding-right:240px!important}
+@media (min-width:861px){
+  #mhero-userbar.ub-docked{position:relative;top:auto;right:auto;left:auto;margin-left:auto;padding-left:8px;flex:none;z-index:40}
+  #mhero-userbar.ub-docked .dd{z-index:45}
+}
+@media (min-width:861px) and (max-width:1180px){
+  #mhero-userbar .t{gap:6px;padding:0 8px 0 10px}
+  #mhero-userbar .t .n{max-width:96px}
+}
 #mhero-userbar .hb-ico{position:relative;display:block;width:18px;height:14px}
 #mhero-userbar .hb-ico::before,#mhero-userbar .hb-ico::after{content:"";position:absolute;left:0;width:18px;height:2px;background:currentColor;border-radius:1px;transition:transform .3s cubic-bezier(.23,1,.32,1),top .3s cubic-bezier(.23,1,.32,1),box-shadow .3s}
 #mhero-userbar .hb-ico::before{top:0;box-shadow:0 6px 0 currentColor}
@@ -83,6 +92,12 @@ body>.nav{padding-right:220px!important}
 _JS = """
 (function(){
   var b=document.getElementById('mhero-userbar'); if(!b) return;
+  var host=document.querySelector('body > .ant-header > .in, body > .topbar > .in, body > .nav > .in')||document.querySelector('body > .nav');
+  if(host&&!host.contains(b)){
+    var toggle=host.querySelector(':scope > .nav-toggle, :scope > .burger, :scope > [data-burger]');
+    if(toggle) host.insertBefore(b, toggle); else host.appendChild(b);
+    b.classList.add('ub-docked');
+  }
   var t=b.querySelector('.t'), hb=b.querySelector('.hb'), mask=b.querySelector('.mask');
   var mq=window.matchMedia('(max-width:860px)');
   function setOpen(o){
