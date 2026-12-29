@@ -960,6 +960,9 @@ _PANEL_JS = r"""
     var anyOpen = document.querySelectorAll('.hc-modal-mask.is-open').length > 0;
     document.documentElement.classList.toggle('ds-modal-open', anyOpen);
     if (document.body) document.body.classList.toggle('ds-modal-open', anyOpen);
+    if (window.MheroModalLock && typeof window.MheroModalLock.sync === 'function') {
+      window.MheroModalLock.sync();
+    }
   }
 
   function renderTpl(tpl) {

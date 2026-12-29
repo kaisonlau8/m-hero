@@ -1190,11 +1190,12 @@ def get_system_spec(system_id: str) -> dict[str, Any]:
     spec = SYSTEM_CATALOG.get(sid)
     if spec is not None:
         return copy.deepcopy(spec)
+    fallback_name = "HeroClaw通知控制台" if sid == "heroclaw" else (sid or "业务系统")
     return {
         "id": sid or "unknown",
-        "name": sid or "业务系统",
-        "local_url": "",
-        "gateway_prefix": "",
+        "name": fallback_name,
+        "local_url": "http://127.0.0.1:9017" if sid == "heroclaw" else "",
+        "gateway_prefix": "/heroclaw" if sid == "heroclaw" else "",
         "manage_path": "/notifications",
         "description": "业务通知与飞书待办管理",
         "roles": [

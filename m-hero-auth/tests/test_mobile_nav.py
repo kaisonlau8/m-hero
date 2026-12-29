@@ -90,3 +90,11 @@ def test_burger_api_and_auto_insert_contract():
     assert "margin-left: auto" in mobile
     assert "order: 999" in mobile
     assert "靠品牌一侧" not in mobile
+    # 全系统模态弹窗背景物理锁与防滚轮/触控穿透守卫
+    assert "__mheroModalScrollLock" in js
+    assert "MheroModalLock" in js
+    assert "body.style.position = 'fixed'" in js
+    assert "passive: false" in js
+    for sel in (".hc-modal-mask.is-open", ".hc-modal-backdrop.is-open", ".drawer-root.is-open", ".mg-modal-backdrop.is-open", ".nr-modal-backdrop.is-open", ".mc-modal-backdrop:not([hidden])"):
+        assert sel in css and sel in js
+    assert "overscroll-behavior: none !important;" in css
