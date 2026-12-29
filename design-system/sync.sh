@@ -34,6 +34,7 @@ done < <(
   resolve_target "$WORKSPACE/accident-vehicle-reminder/static/ds" "$ROOT/accident-vehicle-reminder/static/ds" || true
   resolve_target "$WORKSPACE/m-hero-contacts/ds" "$ROOT/m-hero-contacts/ds" || true
   resolve_target "$WORKSPACE/m-hero-groups/ds" "$ROOT/m-hero-groups/ds" || true
+  resolve_target "$WORKSPACE/m-hero-heroclaw/ds" "$ROOT/m-hero-heroclaw/ds" || true
 )
 
 BRAND_FILES="logo-white.png logo-white@2x.png logo-blue.png logo-blue@2x.png favicon.ico icon-16.png icon-32.png icon-48.png icon-180.png icon-192.png icon-512.png"

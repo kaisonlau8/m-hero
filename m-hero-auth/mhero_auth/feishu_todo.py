@@ -429,6 +429,26 @@ class FeishuTodoClient:
             error=str(exc),
         )
 
+    def _use_heroclaw(self) -> bool:
+        if self.base_url != DEFAULT_BASE_URL:
+            return False
+        from .heroclaw import is_heroclaw_enabled
+
+        return is_heroclaw_enabled()
+
+    def _heroclaw_todo_result(self, raw: dict[str, Any], *, fallback_guid: str = "", default_action: str = "created") -> FeishuTodoResult:
+        td = raw.get("todo_result") if isinstance(raw.get("todo_result"), dict) else raw
+        ok = bool(td.get("ok", raw.get("todo_ok", raw.get("ok", False))))
+        return FeishuTodoResult(
+            ok=ok,
+            task_guid=str(td.get("task_guid") or raw.get("task_guid") or fallback_guid or ""),
+            url=str(td.get("url") or raw.get("url") or ""),
+            action=str(td.get("action") or (default_action if ok else "error")),
+            permission_missing=bool(td.get("permission_missing", False)),
+            missing_scopes=list(td.get("missing_scopes") or []),
+            error=str(td.get("error") or raw.get("error") or ""),
+        )
+
     def create_todo(
         self,
         *,
@@ -457,7 +477,31 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=False, action="disabled")
         if self.dry_run:
             return FeishuTodoResult(ok=True, action="dry_run")
-        if not self.app_id or not self.app_secret:
+        if self._use_heroclaw():
+            try:
+                from .heroclaw import HeroClawClient, normalize_system_id
+
+                hc = HeroClawClient(normalize_system_id(system, origin_name))
+                resp = hc.dispatch_todo(
+                    action="create",
+                    summary=clean_summary,
+                    description=_truncate_utf8(description, 3000),
+                    assignee_open_ids=assignees,
+                    follower_open_ids=follower_open_ids,
+                    due_at=due_at,
+                    is_all_day=is_all_day,
+                    origin_name=origin_name,
+                    origin_url=origin_url,
+                    origin_title=origin_title,
+                    dedup_key=dedup_key,
+                    mode=mode,
+                    reminder_minutes=reminder_minutes,
+                )
+                return self._heroclaw_todo_result(resp, default_action="created")
+            except Exception as exc:  # noqa: BLE001
+                if not (self.app_id and self.app_secret) or self.app_id == "heroclaw-proxy":
+                    return FeishuTodoResult(ok=False, action="error", error=str(exc))
+        if not self.app_id or not self.app_secret or self.app_id == "heroclaw-proxy":
             return FeishuTodoResult(ok=False, action="disabled", error="missing app credentials")
 
         members: list[dict[str, str]] = [
@@ -535,7 +579,28 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=False, task_guid=guid, action="disabled")
         if self.dry_run:
             return FeishuTodoResult(ok=True, task_guid=guid, action="dry_run")
-        if not self.app_id or not self.app_secret:
+        if self._use_heroclaw():
+            try:
+                from .heroclaw import HeroClawClient, normalize_system_id
+
+                hc = HeroClawClient(normalize_system_id(""))
+                if completed_at is not None and str(completed_at) != "0":
+                    resp = hc.dispatch_todo(action="complete", task_guid=guid)
+                    return self._heroclaw_todo_result(resp, fallback_guid=guid, default_action="completed")
+                resp = hc.dispatch_todo(
+                    action="update",
+                    task_guid=guid,
+                    existing_task_guid=guid,
+                    summary=summary or "",
+                    description=description or "",
+                    due_at=due_at,
+                    is_all_day=is_all_day,
+                )
+                return self._heroclaw_todo_result(resp, fallback_guid=guid, default_action="updated")
+            except Exception as exc:  # noqa: BLE001
+                if not (self.app_id and self.app_secret) or self.app_id == "heroclaw-proxy":
+                    return FeishuTodoResult(ok=False, task_guid=guid, action="error", error=str(exc))
+        if not self.app_id or not self.app_secret or self.app_id == "heroclaw-proxy":
             return FeishuTodoResult(ok=False, task_guid=guid, action="disabled", error="missing app credentials")
 
         task_patch: dict[str, Any] = {}
@@ -587,7 +652,17 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=False, task_guid=guid, action="disabled")
         if self.dry_run:
             return FeishuTodoResult(ok=True, task_guid=guid, action="dry_run")
-        if not self.app_id or not self.app_secret:
+        if self._use_heroclaw():
+            try:
+                from .heroclaw import HeroClawClient, normalize_system_id
+
+                hc = HeroClawClient(normalize_system_id(""))
+                resp = hc.dispatch_todo(action="complete", task_guid=guid)
+                return self._heroclaw_todo_result(resp, fallback_guid=guid, default_action="completed")
+            except Exception as exc:  # noqa: BLE001
+                if not (self.app_id and self.app_secret) or self.app_id == "heroclaw-proxy":
+                    return FeishuTodoResult(ok=False, task_guid=guid, action="error", error=str(exc))
+        if not self.app_id or not self.app_secret or self.app_id == "heroclaw-proxy":
             return FeishuTodoResult(ok=False, task_guid=guid, action="disabled", error="missing app credentials")
 
         now_ms = str(int(time.time() * 1000))
@@ -660,7 +735,36 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=False, task_guid=str(existing_task_guid or "").strip(), action="disabled")
         if self.dry_run:
             return FeishuTodoResult(ok=True, task_guid=str(existing_task_guid or "").strip(), action="dry_run")
-        if not self.app_id or not self.app_secret:
+        if self._use_heroclaw():
+            try:
+                from .heroclaw import HeroClawClient, normalize_system_id
+
+                hc = HeroClawClient(normalize_system_id(system, origin_name))
+                resp = hc.dispatch_todo(
+                    action="upsert",
+                    existing_task_guid=str(existing_task_guid or "").strip(),
+                    summary=clean_summary,
+                    description=_truncate_utf8(description, 3000),
+                    assignee_open_ids=assignees,
+                    follower_open_ids=follower_open_ids,
+                    due_at=due_at,
+                    is_all_day=is_all_day,
+                    origin_name=origin_name,
+                    origin_url=origin_url,
+                    origin_title=origin_title,
+                    dedup_key=dedup_key,
+                    mode=mode,
+                    reminder_minutes=reminder_minutes,
+                )
+                return self._heroclaw_todo_result(
+                    resp,
+                    fallback_guid=str(existing_task_guid or "").strip(),
+                    default_action="updated" if existing_task_guid else "created",
+                )
+            except Exception as exc:  # noqa: BLE001
+                if not (self.app_id and self.app_secret) or self.app_id == "heroclaw-proxy":
+                    return FeishuTodoResult(ok=False, task_guid=str(existing_task_guid or "").strip(), action="error", error=str(exc))
+        if not self.app_id or not self.app_secret or self.app_id == "heroclaw-proxy":
             return FeishuTodoResult(ok=False, action="disabled", error="missing app credentials")
 
         guid = str(existing_task_guid or "").strip()
@@ -808,6 +912,18 @@ def from_env(
             return FeishuTodoClient(
                 app_id,
                 app_secret,
+                enabled=enabled,
+                dry_run=dry_run,
+                timeout=timeout,
+                base_url=base_url,
+            )
+    if base_url == DEFAULT_BASE_URL:
+        from .heroclaw import is_heroclaw_enabled
+
+        if is_heroclaw_enabled():
+            return FeishuTodoClient(
+                "heroclaw-proxy",
+                "heroclaw-proxy",
                 enabled=enabled,
                 dry_run=dry_run,
                 timeout=timeout,

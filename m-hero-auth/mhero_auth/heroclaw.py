@@ -1,0 +1,2050 @@
+"""HeroClaw 统一通知与待办共享客户端 + 全系统「通知管理」规则与模板引擎（仅依赖 Python 标准库）。
+
+职责：
+1. HeroClawClient：为全部猛士业务系统提供统一的飞书通知（文本、交互卡片、文件、群消息、群机器人、卡片更新）、
+   飞书待办（创建、幂等更新、完成闭环）及手机号解析 HTTP 接口，统一汇聚至 HeroClaw 通知控制台落库与统计。
+2. SYSTEM_CATALOG + NotifyConfigStore：为全部 8 个业务系统提供统一的「通知管理」数据模型（触发条件、接收角色、
+   额外指定接收人、发送方式「仅发飞书通知 / 仅发飞书待办 / 同时发通知与待办」、通知与待办模板、动态变量渲染与预览）。
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import fcntl
+import json
+import logging
+import os
+import re
+import secrets
+import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+logger = logging.getLogger("mhero_auth.heroclaw")
+
+BEIJING_TZ = timezone(timedelta(hours=8))
+DELIVERY_MODES = ("notify", "todo", "both")
+DELIVERY_MODE_LABELS = {
+    "notify": "仅发飞书通知",
+    "todo": "仅发飞书待办",
+    "both": "飞书通知 + 待办",
+}
+MSG_FORMATS = ("card", "text")
+MSG_FORMAT_LABELS = {
+    "card": "飞书交互卡片",
+    "text": "飞书文本消息",
+}
+
+ROLE_LABELS = {
+    "store": "门店售后负责人",
+    "supervisor": "区域服务督导",
+    "national": "全国收件人",
+    "admin": "系统管理员",
+    "applicant": "申请提交人",
+    "group": "目标飞书群组",
+}
+
+_PLACEHOLDER_RE = re.compile(r"\{([^{}\r\n]+)\}")
+_STORE_LOCKS: dict[str, threading.Lock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def beijing_now_str() -> str:
+    return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def normalize_mobile(phone: Any) -> str:
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    if digits.startswith("86") and len(digits) == 13:
+        digits = digits[2:]
+    return digits
+
+
+def build_simple_feishu_card(
+    title: str,
+    body_md: str,
+    *,
+    template: str = "blue",
+    footer: str = "猛士服务运营 · HeroClaw",
+    button_text: str = "",
+    button_url: str = "",
+) -> dict[str, Any]:
+    """将标题与正文模板组装为标准飞书交互卡片。"""
+    elements: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "lark_md", "content": str(body_md or "").strip() or "—"}},
+    ]
+    if button_text and button_url:
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": str(button_text)},
+                        "type": "primary",
+                        "url": str(button_url),
+                    }
+                ],
+            }
+        )
+    if footer:
+        elements.append(
+            {
+                "tag": "note",
+                "elements": [{"tag": "plain_text", "content": str(footer)}],
+            }
+        )
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": str(title or "业务提醒")[:120]},
+            "template": template or "blue",
+        },
+        "elements": elements,
+    }
+
+
+# --------------------------------------------------------------------------- 8 大业务系统通知规范目录
+SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
+    "accident": {
+        "id": "accident",
+        "name": "事故车提醒",
+        "local_url": "http://127.0.0.1:9000",
+        "gateway_prefix": "/accident",
+        "manage_path": "/notifications",
+        "description": "事故维修超期跟进提醒、门店在修汇总与区域/全国日报推送",
+        "roles": [
+            {"key": "store", "label": "门店售后负责人"},
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "national", "label": "全国收件人"},
+            {"key": "admin", "label": "系统管理员"},
+        ],
+        "triggers": [
+            {
+                "key": "overdue_days",
+                "label": "事故车进店超期达阈值",
+                "desc": "未质检完工且在店维修天数达到设定天数时触发",
+                "param_key": "threshold",
+                "param_label": "超期阈值（天）",
+                "param_type": "number",
+                "param_default": 7,
+            },
+            {
+                "key": "store_daily_summary",
+                "label": "每日门店在修事故车汇总",
+                "desc": "每日定时汇总门店全部未完工事故维修车辆",
+                "param_key": "trigger_time",
+                "param_label": "推送时刻",
+                "param_type": "text",
+                "param_default": "10:00",
+            },
+            {
+                "key": "region_national_report",
+                "label": "区域及全国事故车日报",
+                "desc": "每日生成区域与全国事故车汇总报表并推送",
+                "param_key": "trigger_time",
+                "param_label": "推送时刻",
+                "param_type": "text",
+                "param_default": "10:00",
+            },
+        ],
+        "variables": [
+            {"key": "门店名称", "sample": "武汉光谷用户中心", "aliases": ["store_name", "store"]},
+            {"key": "门店编码", "sample": "MSCHUB002", "aliases": ["store_code"]},
+            {"key": "区域", "sample": "华中区", "aliases": ["region"]},
+            {"key": "车架号", "sample": "LDP917DEMO0001234", "aliases": ["vin"]},
+            {"key": "车架号后8位", "sample": "00001234", "aliases": ["vin_short"]},
+            {"key": "车型", "sample": "全新M817", "aliases": ["vehicle_model", "model"]},
+            {"key": "进店日期", "sample": "2026-12-18", "aliases": ["entry_date"]},
+            {"key": "在店天数", "sample": "11", "aliases": ["days_in_shop"]},
+            {"key": "当前节点", "sample": "钣金喷漆中", "aliases": ["current_stage"]},
+            {"key": "超期级别", "sample": "10天超期", "aliases": ["level_label"]},
+            {"key": "快照日期", "sample": "2026-12-29", "aliases": ["snapshot_date"]},
+            {"key": "在修台数", "sample": "6", "aliases": ["total_count"]},
+            {"key": "超期台数", "sample": "2", "aliases": ["overdue_count"]},
+        ],
+        "default_rules": [
+            {
+                "id": "accident_overdue_alert",
+                "name": "事故车进店超期跟进提醒",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "overdue_days",
+                "trigger_params": {"threshold": 7},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["store", "supervisor", "national"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "{超期级别} — 事故车超期提醒",
+                "body_template": (
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**车型**：{车型}\n"
+                    "**车架号**：{车架号}\n"
+                    "**进店时间**：{进店日期}（已进店 {在店天数} 天）\n"
+                    "**当前节点**：{当前节点}\n"
+                    "请尽快推进维修进度，完工后待办自动结案。"
+                ),
+                "todo_summary_template": "{超期级别}事故车：{门店名称} {车架号后8位}（已进店{在店天数}天）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "accident_store_daily",
+                "name": "门店每日在修事故车汇总",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "store_daily_summary",
+                "trigger_params": {"trigger_time": "10:00"},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["store"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "门店在修事故车日报 · {门店名称}",
+                "body_template": (
+                    "**统计日期**：{快照日期}\n"
+                    "**本店在修台数**：{在修台数} 台\n"
+                    "**超期未结案**：{超期台数} 台\n"
+                    "请核对在修车辆进度并按节点推进。"
+                ),
+                "todo_summary_template": "核对本店在修事故车汇总：{门店名称}（{快照日期}）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "accident_region_daily",
+                "name": "区域及全国事故车日报推送",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "region_national_report",
+                "trigger_params": {"trigger_time": "10:00"},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["supervisor", "national"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "事故车日报汇总 · {区域}",
+                "body_template": (
+                    "**统计日期**：{快照日期}\n"
+                    "**辖区在修台数**：{在修台数} 台（其中超期 {超期台数} 台）\n"
+                    "详细清单已随报表文件下发。"
+                ),
+                "todo_summary_template": "查阅事故车汇总日报：{区域}（{快照日期}）",
+                "todo_due_time": "18:00",
+            },
+        ],
+    },
+    "vip": {
+        "id": "vip",
+        "name": "VIP 保养提醒",
+        "local_url": "http://127.0.0.1:9002",
+        "gateway_prefix": "/vip",
+        "manage_path": "/notifications",
+        "description": "VIP 客户保养招揽跟进提醒、督导确认闭环与运行状态提醒",
+        "roles": [
+            {"key": "store", "label": "门店售后负责人"},
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "national", "label": "全国收件人"},
+            {"key": "admin", "label": "系统管理员"},
+        ],
+        "triggers": [
+            {
+                "key": "vip_task_matched",
+                "label": "命中 VIP 客户保养跟进任务",
+                "desc": "每日保养任务匹配到在册 VIP 客户且尚未发送提醒时触发",
+                "param_key": "vip_scope",
+                "param_label": "适用 VIP 级别",
+                "param_type": "text",
+                "param_default": "全部级别",
+            },
+            {
+                "key": "service_health_alert",
+                "label": "服务运行状态异常",
+                "desc": "守护巡检发现接口响应异常或数据超期未就绪时触发",
+                "param_key": "cooldown_minutes",
+                "param_label": "冷却间隔（分钟）",
+                "param_type": "number",
+                "param_default": 30,
+            },
+        ],
+        "variables": [
+            {"key": "门店名称", "sample": "武汉光谷用户中心", "aliases": ["store_name"]},
+            {"key": "门店编码", "sample": "MSCHUB002", "aliases": ["store_code"]},
+            {"key": "区域", "sample": "华中区", "aliases": ["region"]},
+            {"key": "客户姓名", "sample": "王先生", "aliases": ["name", "owner_name"]},
+            {"key": "VIP级别", "sample": "黑金VIP", "aliases": ["vip_level"]},
+            {"key": "车架号", "sample": "LDP917VIP00008888", "aliases": ["vin"]},
+            {"key": "车系", "sample": "全新M817", "aliases": ["series", "aftersales_series"]},
+            {"key": "任务类型", "sample": "首保招揽", "aliases": ["task_type"]},
+            {"key": "任务编码", "sample": "TK20261229001", "aliases": ["task_code"]},
+            {"key": "到期日期", "sample": "2026-12-31", "aliases": ["due_at"]},
+            {"key": "异常说明", "sample": "状态探活超时", "aliases": ["error_detail"]},
+        ],
+        "default_rules": [
+            {
+                "id": "vip_maintenance_due",
+                "name": "VIP 客户保养招揽跟进提醒",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "vip_task_matched",
+                "trigger_params": {"vip_scope": "全部级别"},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["store", "supervisor", "national"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "VIP 客户保养提醒",
+                "body_template": (
+                    "**门店名称**：{门店名称}（{区域}）\n"
+                    "**客户姓名**：{客户姓名}（{VIP级别}）\n"
+                    "**车架号**：{车架号}\n"
+                    "**车系**：{车系}\n"
+                    "**任务类型**：{任务类型}\n"
+                    "**到期日期**：{到期日期}\n"
+                    "请及时联系门店预约保养并完成跟进闭环。"
+                ),
+                "todo_summary_template": "VIP 保养跟进：{门店名称} {客户姓名}（{任务类型}）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "vip_service_health",
+                "name": "服务运行状态异常告警",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "service_health_alert",
+                "trigger_params": {"cooldown_minutes": 30},
+                "delivery_mode": "notify",
+                "msg_format": "text",
+                "recipient_roles": ["admin"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "VIP 保养提醒服务状态提醒",
+                "body_template": "检测到 VIP 保养提醒服务运行状态异常：{异常说明}，请及时核查。",
+                "todo_summary_template": "排查 VIP 保养提醒服务运行异常",
+                "todo_due_time": "18:00",
+            },
+        ],
+    },
+    "district": {
+        "id": "district",
+        "name": "DMS 数据同步控制台",
+        "local_url": "http://127.0.0.1:9003",
+        "gateway_prefix": "/dms",
+        "manage_path": "/notifications",
+        "description": "售后业务数据定时同步结果播报、日报分发与同步异常督办",
+        "roles": [
+            {"key": "group", "label": "目标飞书群组"},
+            {"key": "national", "label": "全国收件人"},
+            {"key": "admin", "label": "系统管理员"},
+            {"key": "supervisor", "label": "区域服务督导"},
+        ],
+        "triggers": [
+            {
+                "key": "sync_completed",
+                "label": "业务数据同步与日报生成完成",
+                "desc": "每日业务源表同步及区域指标日报文件生成成功时触发",
+                "param_key": "trigger_time",
+                "param_label": "常规时刻",
+                "param_type": "text",
+                "param_default": "08:30",
+            },
+            {
+                "key": "sync_failed",
+                "label": "业务数据同步失败或中断",
+                "desc": "登录会话失效或业务源表同步重试后仍未成功时触发",
+                "param_key": "retry_limit",
+                "param_label": "重试次数后触发",
+                "param_type": "number",
+                "param_default": 2,
+            },
+        ],
+        "variables": [
+            {"key": "周期", "sample": "2026 Q4", "aliases": ["period"]},
+            {"key": "同步状态", "sample": "已完成", "aliases": ["status_label", "status"]},
+            {"key": "文件份数", "sample": "7", "aliases": ["file_count"]},
+            {"key": "开始时间", "sample": "2026-12-29 08:30:02", "aliases": ["started_at"]},
+            {"key": "完成时间", "sample": "2026-12-29 08:34:18", "aliases": ["finished_at"]},
+            {"key": "报表文件名", "sample": "区域各指标情况一览1229.xlsx", "aliases": ["report_name"]},
+            {"key": "异常原因", "sample": "登录会话需人工续期", "aliases": ["error"]},
+        ],
+        "default_rules": [
+            {
+                "id": "district_sync_completed",
+                "name": "业务数据同步与区域日报完成通知",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "sync_completed",
+                "trigger_params": {"trigger_time": "08:30"},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["group", "national"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "区域报表已生成",
+                "body_template": (
+                    "**周期**：{周期}\n"
+                    "**状态**：{同步状态}（共 {文件份数} 份业务表）\n"
+                    "**开始**：{开始时间}\n"
+                    "**结束**：{完成时间}\n"
+                    "**文件**：{报表文件名}"
+                ),
+                "todo_summary_template": "查阅最新区域指标日报（{周期}）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "district_sync_failed",
+                "name": "业务数据同步异常告警",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "sync_failed",
+                "trigger_params": {"retry_limit": 2},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["group", "national", "admin"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "区域报表同步异常（{同步状态}）",
+                "body_template": (
+                    "**周期**：{周期}\n"
+                    "**状态**：{同步状态}\n"
+                    "**开始**：{开始时间}\n"
+                    "**结束**：{完成时间}\n"
+                    "**原因**：{异常原因}\n"
+                    "请登录控制台检查登录状态并重新触发同步。"
+                ),
+                "todo_summary_template": "处理售后业务数据同步异常（{周期}）",
+                "todo_due_time": "12:00",
+            },
+        ],
+    },
+    "report": {
+        "id": "report",
+        "name": "区域报表",
+        "local_url": "http://127.0.0.1:9013",
+        "gateway_prefix": "/report",
+        "manage_path": "/notifications",
+        "description": "指标修正/剔除申请提审提醒、审批结果反馈与日报/周报更新通知",
+        "roles": [
+            {"key": "admin", "label": "系统管理员"},
+            {"key": "applicant", "label": "申请提交人"},
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "national", "label": "全国收件人"},
+        ],
+        "triggers": [
+            {
+                "key": "exemption_submitted",
+                "label": "督导提交指标修正或剔除申请",
+                "desc": "督导新建修正结果申请或剔除申请进入待审批队列时触发",
+                "param_key": "scope",
+                "param_label": "适用指标范围",
+                "param_type": "text",
+                "param_default": "全部六项指标",
+            },
+            {
+                "key": "exemption_reviewed",
+                "label": "管理员完成申请审批（通过或驳回）",
+                "desc": "管理员对修正或剔除申请作出通过或驳回决定后触发",
+                "param_key": "result_filter",
+                "param_label": "触发结果类型",
+                "param_type": "text",
+                "param_default": "通过及驳回",
+            },
+            {
+                "key": "report_published",
+                "label": "区域指标日报或经营周报更新",
+                "desc": "新快照日期入库计算完成或经营周报导入发布时触发",
+                "param_key": "report_kind",
+                "param_label": "报表类型",
+                "param_type": "text",
+                "param_default": "日报与周报",
+            },
+        ],
+        "variables": [
+            {"key": "申请类型", "sample": "申请修正结果", "aliases": ["request_kind"]},
+            {"key": "申请人", "sample": "张督导", "aliases": ["applicant_name"]},
+            {"key": "区域", "sample": "华中区", "aliases": ["region"]},
+            {"key": "门店名称", "sample": "武汉光谷用户中心", "aliases": ["store_name"]},
+            {"key": "指标名称", "sample": "一次修复率", "aliases": ["metric_name", "dataset_name"]},
+            {"key": "业务单号", "sample": "RO2026122901", "aliases": ["biz_no", "record_key"]},
+            {"key": "申请原因", "sample": "配件在途跨周期已补齐凭证", "aliases": ["reason"]},
+            {"key": "审批结果", "sample": "已通过", "aliases": ["decision_label"]},
+            {"key": "审批意见", "sample": "凭证齐全，予以通过", "aliases": ["review_note"]},
+            {"key": "报表周期", "sample": "2026-12-29", "aliases": ["snapshot_date"]},
+        ],
+        "default_rules": [
+            {
+                "id": "report_exemption_submitted",
+                "name": "督导提交指标修正或剔除申请提醒",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "exemption_submitted",
+                "trigger_params": {"scope": "全部六项指标"},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["admin"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "新增指标申请待审批 · {申请类型}",
+                "body_template": (
+                    "**提交人**：{申请人}\n"
+                    "**所属区域**：{区域}\n"
+                    "**涉及门店**：{门店名称}\n"
+                    "**指标项**：{指标名称}（{业务单号}）\n"
+                    "**申请原因**：{申请原因}\n"
+                    "请前往区域报表审批列表审核处理。"
+                ),
+                "todo_summary_template": "审批区域报表{申请类型}：{门店名称}（{申请人}提交）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "report_exemption_reviewed",
+                "name": "指标申请审批结果反馈通知",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "exemption_reviewed",
+                "trigger_params": {"result_filter": "通过及驳回"},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["applicant", "supervisor"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "指标申请审批结果 · {审批结果}",
+                "body_template": (
+                    "**申请类型**：{申请类型}\n"
+                    "**涉及门店**：{门店名称}（{区域}）\n"
+                    "**指标项**：{指标名称}（{业务单号}）\n"
+                    "**审批结论**：{审批结果}\n"
+                    "**审批意见**：{审批意见}"
+                ),
+                "todo_summary_template": "查看指标申请审批结果：{门店名称}（{审批结果}）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "report_periodic_ready",
+                "name": "区域日报与经营周报更新通知",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "report_published",
+                "trigger_params": {"report_kind": "日报与周报"},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["national"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "区域售后指标报表已更新（{报表周期}）",
+                "body_template": (
+                    "**报表周期**：{报表周期}\n"
+                    "全国及各区域售后指标汇总已更新，可登录区域报表查看详情或导出报表。"
+                ),
+                "todo_summary_template": "查阅区域售后指标报表（{报表周期}）",
+                "todo_due_time": "18:00",
+            },
+        ],
+    },
+    "cleaner": {
+        "id": "cleaner",
+        "name": "超时机器人统计",
+        "local_url": "http://127.0.0.1:5001",
+        "gateway_prefix": "/timeout",
+        "manage_path": "/notifications",
+        "description": "客户群覆盖与响应周报推送、新增群未配机器人提醒与超时频发督办",
+        "roles": [
+            {"key": "group", "label": "目标飞书群组"},
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "store", "label": "门店售后负责人"},
+            {"key": "national", "label": "全国收件人"},
+        ],
+        "triggers": [
+            {
+                "key": "weekly_coverage_report",
+                "label": "每周客户群覆盖与超时周报生成",
+                "desc": "每周定时汇总各区域拉群覆盖率与有效超时次数并推送",
+                "param_key": "trigger_time",
+                "param_label": "推送时刻",
+                "param_type": "text",
+                "param_default": "周一 09:40",
+            },
+            {
+                "key": "new_group_no_robot",
+                "label": "新增客户群未配置提醒机器人",
+                "desc": "门店新建客户群但未拉入超时提醒机器人数量达到阈值时触发",
+                "param_key": "threshold",
+                "param_label": "未配群数阈值",
+                "param_type": "number",
+                "param_default": 1,
+            },
+            {
+                "key": "store_timeout_threshold",
+                "label": "门店单日有效超时达阈值",
+                "desc": "单店当日 30 分钟以上有效超时响应次数达到阈值时触发",
+                "param_key": "threshold",
+                "param_label": "超时次数阈值",
+                "param_type": "number",
+                "param_default": 3,
+            },
+        ],
+        "variables": [
+            {"key": "周期起止", "sample": "2026-12-21 ~ 2026-12-27", "aliases": ["week_range"]},
+            {"key": "门店名称", "sample": "武汉光谷用户中心", "aliases": ["store_name", "store"]},
+            {"key": "区域", "sample": "华中区", "aliases": ["region", "theater"]},
+            {"key": "客户群总数", "sample": "1280", "aliases": ["total_groups"]},
+            {"key": "覆盖率", "sample": "96.4%", "aliases": ["coverage_rate"]},
+            {"key": "本周新增群数", "sample": "42", "aliases": ["new_groups"]},
+            {"key": "未配机器人群数", "sample": "2", "aliases": ["no_robot_groups"]},
+            {"key": "有效超时次数", "sample": "5", "aliases": ["valid_timeouts"]},
+            {"key": "群名称", "sample": "猛士VIP专属服务群", "aliases": ["group_name"]},
+        ],
+        "default_rules": [
+            {
+                "id": "cleaner_weekly_report",
+                "name": "客户群覆盖与超时统计周报推送",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "weekly_coverage_report",
+                "trigger_params": {"trigger_time": "周一 09:40"},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["group", "national"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "客户群覆盖与超时周报（{周期起止}）",
+                "body_template": (
+                    "**统计周期**：{周期起止}\n"
+                    "**在管客户群**：{客户群总数} 个（机器人覆盖率 {覆盖率}）\n"
+                    "**本周新增群**：{本周新增群数} 个（待配机器人 {未配机器人群数} 个）\n"
+                    "**本周有效超时**：{有效超时次数} 次"
+                ),
+                "todo_summary_template": "查阅客户群覆盖与超时统计周报（{周期起止}）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "cleaner_no_robot_alert",
+                "name": "新增客户群未配置超时机器人督办",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "new_group_no_robot",
+                "trigger_params": {"threshold": 1},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["supervisor", "store"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "新增客户群待配置提醒机器人 · {门店名称}",
+                "body_template": (
+                    "**门店名称**：{门店名称}（{区域}）\n"
+                    "**待配机器人群数**：{未配机器人群数} 个\n"
+                    "**示例客户群**：{群名称}\n"
+                    "请尽快在新增客户群中配置超时提醒机器人。"
+                ),
+                "todo_summary_template": "为新增客户群配置超时机器人：{门店名称}（{未配机器人群数}个群）",
+                "todo_due_time": "18:00",
+            },
+        ],
+    },
+    "nss": {
+        "id": "nss",
+        "name": "NSS 问卷提醒",
+        "local_url": "http://127.0.0.1:9005",
+        "gateway_prefix": "/nss",
+        "manage_path": "/notifications",
+        "description": "新车交付满指定天数满意度调研前日回访提醒与每周填写率简报",
+        "roles": [
+            {"key": "store", "label": "门店售后负责人"},
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "national", "label": "全国收件人"},
+            {"key": "group", "label": "目标飞书群组"},
+        ],
+        "triggers": [
+            {
+                "key": "delivery_offset_due",
+                "label": "车辆交付满指定偏移天数",
+                "desc": "车辆交付日加上设定偏移天数等于当日且符合考核条件时触发",
+                "param_key": "offset_days",
+                "param_label": "交付后天数",
+                "param_type": "number",
+                "param_default": 89,
+            },
+            {
+                "key": "weekly_nss_report",
+                "label": "每周 NSS 问卷填写率周报生成",
+                "desc": "每周汇总各区域提醒台数与问卷填写率并推送简报",
+                "param_key": "trigger_time",
+                "param_label": "推送时刻",
+                "param_type": "text",
+                "param_default": "周一 09:30",
+            },
+        ],
+        "variables": [
+            {"key": "车架号", "sample": "LDP917NSS00005678", "aliases": ["vin"]},
+            {"key": "车架号后6位", "sample": "005678", "aliases": ["vin_tail"]},
+            {"key": "交付日期", "sample": "2026-10-01", "aliases": ["delivery_date"]},
+            {"key": "车牌号", "sample": "鄂A88888", "aliases": ["plate"]},
+            {"key": "车系", "sample": "全新M817", "aliases": ["series_name", "series"]},
+            {"key": "车型", "sample": "全新M817 增程版", "aliases": ["model"]},
+            {"key": "门店名称", "sample": "武汉光谷用户中心", "aliases": ["store", "store_name"]},
+            {"key": "区域", "sample": "华中区", "aliases": ["region"]},
+            {"key": "售后负责人", "sample": "李经理", "aliases": ["manager_name"]},
+            {"key": "周期起止", "sample": "2026-12-21 ~ 2026-12-27", "aliases": ["week_range"]},
+            {"key": "提醒台数", "sample": "68", "aliases": ["reminder_count"]},
+            {"key": "已填台数", "sample": "54", "aliases": ["filled_count"]},
+            {"key": "填写率", "sample": "79.4%", "aliases": ["fill_rate"]},
+        ],
+        "default_rules": [
+            {
+                "id": "nss_90d_reminder",
+                "name": "全新M817 · 90天NSS调研前日提醒",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "delivery_offset_due",
+                "trigger_params": {"offset_days": 89},
+                "delivery_mode": "both",
+                "msg_format": "text",
+                "recipient_roles": ["store", "supervisor"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "NSS 满意度问卷回访提醒 · {门店名称}",
+                "body_template": (
+                    "车架号：{车架号}\n"
+                    "交付日期：{交付日期}\n"
+                    "车牌号：{车牌号}\n"
+                    "车系：{车系}\n"
+                    "车型：{车型}\n"
+                    "交付门店：{门店名称}\n"
+                    "门店服务经理：{售后负责人}\n"
+                    "该用户明天将会收到 NSS 满意度调研问卷，请及时跟进！"
+                ),
+                "todo_summary_template": "[NSS 问卷提醒] {门店名称} {车架号后6位}",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "nss_weekly_report",
+                "name": "NSS 问卷填写率周报推送",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "weekly_nss_report",
+                "trigger_params": {"trigger_time": "周一 09:30"},
+                "delivery_mode": "notify",
+                "msg_format": "text",
+                "recipient_roles": ["group", "national"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "NSS 周报｜{周期起止}",
+                "body_template": (
+                    "NSS 周报｜{周期起止}（北京时间）\n"
+                    "本周共提醒 {提醒台数} 台，已填写 {已填台数} 台（填写率 {填写率}）。"
+                ),
+                "todo_summary_template": "审阅 NSS 问卷填写率周报（{周期起止}）",
+                "todo_due_time": "18:00",
+            },
+        ],
+    },
+    "contacts": {
+        "id": "contacts",
+        "name": "猛士联络人",
+        "local_url": "http://127.0.0.1:9015",
+        "gateway_prefix": "/contacts",
+        "manage_path": "/notifications",
+        "description": "在网门店售后负责人与服务督导通讯录缺漏巡检及门店状态变更通知",
+        "roles": [
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "store", "label": "门店售后负责人"},
+            {"key": "admin", "label": "系统管理员"},
+        ],
+        "triggers": [
+            {
+                "key": "contact_incomplete_patrol",
+                "label": "门店联系人或飞书账号缺漏巡检",
+                "desc": "每日巡检发现在网门店缺少督导、售后负责人或飞书未匹配时触发",
+                "param_key": "trigger_time",
+                "param_label": "巡检时刻",
+                "param_type": "text",
+                "param_default": "08:10",
+            },
+            {
+                "key": "store_status_changed",
+                "label": "门店新增入网、退网或恢复在网",
+                "desc": "在网门店名录发生新增门店、退网停用或恢复在网变更时触发",
+                "param_key": "change_scope",
+                "param_label": "监控变更类型",
+                "param_type": "text",
+                "param_default": "新增 / 退网 / 恢复",
+            },
+        ],
+        "variables": [
+            {"key": "门店编码", "sample": "MSCHUB002", "aliases": ["store_code", "code"]},
+            {"key": "门店名称", "sample": "武汉光谷用户中心", "aliases": ["store_name", "name"]},
+            {"key": "区域", "sample": "华中区", "aliases": ["region"]},
+            {"key": "服务督导", "sample": "张督导", "aliases": ["supervisor_name"]},
+            {"key": "待补全门店数", "sample": "2", "aliases": ["incomplete_count"]},
+            {"key": "缺漏事项", "sample": "缺少售后业务负责人手机号", "aliases": ["issue_summary"]},
+            {"key": "变更类型", "sample": "门店退网", "aliases": ["change_action"]},
+            {"key": "操作人", "sample": "管理员", "aliases": ["actor"]},
+            {"key": "变更说明", "sample": "业务调整移交同城中心店", "aliases": ["change_note"]},
+        ],
+        "default_rules": [
+            {
+                "id": "contacts_incomplete_patrol",
+                "name": "门店联络人信息缺漏每日巡检提醒",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "contact_incomplete_patrol",
+                "trigger_params": {"trigger_time": "08:10"},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["supervisor", "store", "admin"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "门店联络人信息待补全提醒",
+                "body_template": (
+                    "**所属区域**：{区域}\n"
+                    "**涉及门店**：{门店编码} {门店名称}\n"
+                    "**待完善项**：{缺漏事项}\n"
+                    "请登录猛士联络人补全联系人及有效飞书手机号，补全后待办自动完成。"
+                ),
+                "todo_summary_template": "补全门店联系人：{门店编码} {门店名称}",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "contacts_store_change",
+                "name": "门店入网与退网状态变更通知",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "store_status_changed",
+                "trigger_params": {"change_scope": "新增 / 退网 / 恢复"},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["supervisor", "admin"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "门店状态变更通知 · {门店名称}",
+                "body_template": (
+                    "**门店**：{门店编码} {门店名称}（{区域}）\n"
+                    "**变更类型**：{变更类型}\n"
+                    "**操作人**：{操作人}\n"
+                    "**说明**：{变更说明}"
+                ),
+                "todo_summary_template": "确认门店状态变更交接：{门店编码} {门店名称}",
+                "todo_due_time": "18:00",
+            },
+        ],
+    },
+    "groups": {
+        "id": "groups",
+        "name": "门店与用户分群",
+        "local_url": "http://127.0.0.1:9016",
+        "gateway_prefix": "/segments",
+        "manage_path": "/notifications",
+        "description": "客户群门店归属认领提醒、待归并门店提醒与分群变更通知",
+        "roles": [
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "admin", "label": "系统管理员"},
+            {"key": "store", "label": "门店售后负责人"},
+        ],
+        "triggers": [
+            {
+                "key": "unassigned_group_detected",
+                "label": "存在待指派归属门店的客户群",
+                "desc": "数据更新后发现未归属标准售后门店的客户群数量达到阈值时触发",
+                "param_key": "threshold",
+                "param_label": "待归属群数阈值",
+                "param_type": "number",
+                "param_default": 1,
+            },
+            {
+                "key": "unmapped_store_detected",
+                "label": "出现新增待归并原始门店名称",
+                "desc": "导入或同步后存在尚未关联至在网标准门店的门店名称时触发",
+                "param_key": "threshold",
+                "param_label": "待归并条数阈值",
+                "param_type": "number",
+                "param_default": 1,
+            },
+            {
+                "key": "segment_updated",
+                "label": "自定义门店分群或车主数据更新",
+                "desc": "新建/调整门店分群或完成新一批车主分群数据导入时触发",
+                "param_key": "scope",
+                "param_label": "通知范围",
+                "param_type": "text",
+                "param_default": "分群变更与导入",
+            },
+        ],
+        "variables": [
+            {"key": "待归属群数", "sample": "4", "aliases": ["unassigned_count"]},
+            {"key": "示例群名称", "sample": "猛士车友专属服务群", "aliases": ["sample_group_name"]},
+            {"key": "待归并数", "sample": "2", "aliases": ["unmapped_count"]},
+            {"key": "示例门店名称", "sample": "武汉猛士体验店", "aliases": ["sample_store_name"]},
+            {"key": "分群名称", "sample": "华中重点直营店", "aliases": ["segment_name"]},
+            {"key": "操作人", "sample": "张督导", "aliases": ["actor"]},
+        ],
+        "default_rules": [
+            {
+                "id": "groups_unassigned_alert",
+                "name": "未归属门店客户群认领提醒",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "unassigned_group_detected",
+                "trigger_params": {"threshold": 1},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["supervisor", "admin"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "客户群待指派归属门店提醒（{待归属群数} 个）",
+                "body_template": (
+                    "**待归属客户群**：{待归属群数} 个\n"
+                    "**示例群名称**：{示例群名称}\n"
+                    "请登录门店与用户分群系统完成客户群门店指派。"
+                ),
+                "todo_summary_template": "指派未归属门店客户群（共{待归属群数}个）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "groups_unmapped_store_alert",
+                "name": "新增待归并门店记录提醒",
+                "enabled": True,
+                "is_builtin": True,
+                "trigger_type": "unmapped_store_detected",
+                "trigger_params": {"threshold": 1},
+                "delivery_mode": "notify",
+                "msg_format": "card",
+                "recipient_roles": ["admin"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "新增待归并门店名称提醒（{待归并数} 条）",
+                "body_template": (
+                    "**待归并数量**：{待归并数} 条\n"
+                    "**示例名称**：{示例门店名称}\n"
+                    "请前往门店归并页面确认与在网标准门店的对应关系。"
+                ),
+                "todo_summary_template": "处理待归并门店名称（{待归并数}条）",
+                "todo_due_time": "18:00",
+            },
+        ],
+    },
+}
+
+
+def normalize_system_id(raw: Any, origin_name: Any = "") -> str:
+    """将各仓历史系统名或中文名统一归一到 8 大标准系统 ID。"""
+    aliases = {
+        "accident": "accident",
+        "accident-vehicle-reminder": "accident",
+        "事故车提醒": "accident",
+        "事故车提醒系统": "accident",
+        "vip": "vip",
+        "m-hero-vip-custom-alert": "vip",
+        "vip-custom-alert": "vip",
+        "vip 保养提醒": "vip",
+        "vip保养提醒": "vip",
+        "district": "district",
+        "mhero_district_form": "district",
+        "dms": "district",
+        "dms 数据同步控制台": "district",
+        "report": "report",
+        "reportdb": "report",
+        "区域报表": "report",
+        "cleaner": "cleaner",
+        "store-timeout-cleaner": "cleaner",
+        "timeout": "cleaner",
+        "超时机器人统计": "cleaner",
+        "nss": "nss",
+        "nss_questionnaire_reminder": "nss",
+        "nss 问卷提醒": "nss",
+        "nss问卷提醒": "nss",
+        "contacts": "contacts",
+        "m-hero-contacts": "contacts",
+        "猛士联络人": "contacts",
+        "groups": "groups",
+        "m-hero-groups": "groups",
+        "segments": "groups",
+        "门店与用户分群": "groups",
+        "heroclaw": "heroclaw",
+        "m-hero-heroclaw": "heroclaw",
+        "heroclaw通知控制台": "heroclaw",
+    }
+    for cand in (raw, origin_name, os.environ.get("MHERO_SYSTEM_ID", "")):
+        s = str(cand or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low in aliases:
+            return aliases[low]
+    raw_s = str(raw or "").strip().lower()
+    return raw_s or "heroclaw"
+
+
+def get_system_spec(system_id: str) -> dict[str, Any]:
+    sid = normalize_system_id(system_id)
+    spec = SYSTEM_CATALOG.get(sid)
+    if spec is not None:
+        return copy.deepcopy(spec)
+    return {
+        "id": sid or "unknown",
+        "name": sid or "业务系统",
+        "local_url": "",
+        "gateway_prefix": "",
+        "manage_path": "/notifications",
+        "description": "业务通知与飞书待办管理",
+        "roles": [
+            {"key": "store", "label": "门店售后负责人"},
+            {"key": "supervisor", "label": "区域服务督导"},
+            {"key": "admin", "label": "系统管理员"},
+        ],
+        "triggers": [
+            {
+                "key": "default_trigger",
+                "label": "业务事件触发",
+                "desc": "满足业务条件时触发发送",
+                "param_key": "note",
+                "param_label": "触发参数",
+                "param_type": "text",
+                "param_default": "",
+            }
+        ],
+        "variables": [
+            {"key": "门店名称", "sample": "示例门店", "aliases": ["store_name"]},
+            {"key": "区域", "sample": "华中区", "aliases": ["region"]},
+        ],
+        "default_rules": [],
+    }
+
+
+def render_template_text(template: str, context: dict[str, Any] | None = None, *, system_id: str = "") -> str:
+    """安全渲染模板中的 `{变量名}` 占位符，同时兼容中文字段名与英文别名，未知占位符原样保留。"""
+    text = str(template or "")
+    if not text:
+        return ""
+    raw_ctx = dict(context or {})
+    lookup: dict[str, str] = {}
+    for k, v in raw_ctx.items():
+        if v is not None:
+            lookup[str(k).strip()] = str(v)
+
+    if system_id:
+        spec = SYSTEM_CATALOG.get("report" if system_id == "reportdb" else system_id) or {}
+        for var in spec.get("variables") or []:
+            cn_key = str(var.get("key") or "").strip()
+            aliases = [str(a).strip() for a in (var.get("aliases") or []) if str(a).strip()]
+            found_val: str | None = None
+            if cn_key in lookup:
+                found_val = lookup[cn_key]
+            else:
+                for alias in aliases:
+                    if alias in lookup:
+                        found_val = lookup[alias]
+                        break
+            if found_val is not None:
+                lookup.setdefault(cn_key, found_val)
+                for alias in aliases:
+                    lookup.setdefault(alias, found_val)
+
+    def _sub(match: re.Match[str]) -> str:
+        key = match.group(1).strip()
+        if key in lookup:
+            return lookup[key]
+        return match.group(0)
+
+    return _PLACEHOLDER_RE.sub(_sub, text)
+
+
+def sample_context_for_system(system_id: str) -> dict[str, str]:
+    spec = get_system_spec(system_id)
+    ctx: dict[str, str] = {}
+    for var in spec.get("variables") or []:
+        key = str(var.get("key") or "").strip()
+        sample = str(var.get("sample") or "")
+        if key:
+            ctx[key] = sample
+        for alias in var.get("aliases") or []:
+            if alias:
+                ctx[str(alias)] = sample
+    return ctx
+
+
+def normalize_custom_recipients(raw: Any) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if isinstance(raw, str):
+        # 支持 "张三:13800138000, 13900139000" 简写格式
+        parts = [p.strip() for p in re.split(r"[,，;\n]+", raw) if p.strip()]
+        parsed_list: list[dict[str, str]] = []
+        for part in parts:
+            if ":" in part or "：" in part:
+                sep = ":" if ":" in part else "："
+                nm, ph = part.split(sep, 1)
+                parsed_list.append({"name": nm.strip(), "phone": ph.strip()})
+            else:
+                parsed_list.append({"name": "", "phone": part.strip()})
+        raw = parsed_list
+    if not isinstance(raw, list):
+        return items
+    for entry in raw:
+        if isinstance(entry, str):
+            phone = normalize_mobile(entry)
+            name = ""
+        elif isinstance(entry, dict):
+            phone = normalize_mobile(entry.get("phone") or entry.get("mobile") or "")
+            name = str(entry.get("name") or "").strip()[:40]
+        else:
+            continue
+        if len(phone) == 11 and phone.startswith("1") and phone not in seen:
+            seen.add(phone)
+            items.append({"name": name or f"尾号{phone[-4:]}", "phone": phone})
+    return items
+
+
+def normalize_notify_rule(raw: dict[str, Any], *, system_id: str) -> dict[str, Any]:
+    spec = get_system_spec(system_id)
+    valid_triggers = {t["key"]: t for t in spec.get("triggers") or []}
+    default_trigger = next(iter(valid_triggers.keys()), "default_trigger")
+    valid_roles = {r["key"] for r in spec.get("roles") or []}
+
+    rid = re.sub(r"[^a-zA-Z0-9_-]", "", str(raw.get("id") or "").strip())[:64]
+    if not rid:
+        rid = f"rule_{secrets.token_hex(4)}"
+
+    name = str(raw.get("name") or "").strip()[:80] or "未命名通知规则"
+    enabled = bool(raw.get("enabled", True))
+    if isinstance(raw.get("enabled"), str):
+        enabled = raw["enabled"].strip().lower() not in ("0", "false", "off", "no")
+
+    trigger_type = str(raw.get("trigger_type") or default_trigger).strip()
+    if trigger_type not in valid_triggers:
+        trigger_type = default_trigger
+    t_meta = valid_triggers.get(trigger_type) or {}
+
+    raw_params = raw.get("trigger_params")
+    params: dict[str, Any] = dict(raw_params) if isinstance(raw_params, dict) else {}
+    pkey = t_meta.get("param_key")
+    if pkey:
+        pval = params.get(pkey, raw.get("param_value", t_meta.get("param_default")))
+        if t_meta.get("param_type") == "number":
+            try:
+                params[pkey] = int(float(str(pval).strip()))
+            except (TypeError, ValueError):
+                params[pkey] = int(t_meta.get("param_default") or 1)
+        else:
+            params[pkey] = str(pval if pval is not None else (t_meta.get("param_default") or "")).strip()[:60]
+
+    delivery_mode = str(raw.get("delivery_mode") or "notify").strip().lower()
+    if delivery_mode not in DELIVERY_MODES:
+        delivery_mode = "notify"
+
+    msg_format = str(raw.get("msg_format") or "card").strip().lower()
+    if msg_format not in MSG_FORMATS:
+        msg_format = "card"
+
+    raw_roles = raw.get("recipient_roles")
+    if isinstance(raw_roles, str):
+        raw_roles = [r.strip() for r in raw_roles.split(",") if r.strip()]
+    roles: list[str] = []
+    for r in raw_roles if isinstance(raw_roles, list) else []:
+        rk = str(r).strip()
+        if rk == "manager":
+            rk = "store"
+        if (not valid_roles or rk in valid_roles) and rk not in roles:
+            roles.append(rk)
+
+    custom_recipients = normalize_custom_recipients(raw.get("custom_recipients"))
+    group_target = str(raw.get("group_target") or "").strip()[:300]
+
+    title_tpl = str(raw.get("title_template") or "").strip()[:200] or f"{spec['name']}通知"
+    body_tpl = str(raw.get("body_template") or "").strip()[:3000] or title_tpl
+    todo_tpl = str(raw.get("todo_summary_template") or "").strip()[:300] or title_tpl
+    todo_due_time = str(raw.get("todo_due_time") or "18:00").strip()
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", todo_due_time):
+        todo_due_time = "18:00"
+
+    return {
+        "id": rid,
+        "name": name,
+        "enabled": enabled,
+        "is_builtin": bool(raw.get("is_builtin", False)),
+        "trigger_type": trigger_type,
+        "trigger_params": params,
+        "delivery_mode": delivery_mode,
+        "msg_format": msg_format,
+        "recipient_roles": roles,
+        "custom_recipients": custom_recipients,
+        "group_target": group_target,
+        "title_template": title_tpl,
+        "body_template": body_tpl,
+        "todo_summary_template": todo_tpl,
+        "todo_due_time": todo_due_time,
+        "updated_at": str(raw.get("updated_at") or beijing_now_str()),
+        "updated_by": str(raw.get("updated_by") or "系统"),
+    }
+
+
+def _lock_for_path(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _STORE_LOCKS_GUARD:
+        lk = _STORE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _STORE_LOCKS[key] = lk
+        return lk
+
+
+class NotifyConfigStore:
+    """单业务系统的通知规则与模板持久化存储（原子写 + 文件锁 + HeroClaw 控制台自动同步）。"""
+
+    def __init__(
+        self,
+        system_id: str,
+        storage_path: str | Path,
+        *,
+        on_change: Callable[[list[dict[str, Any]]], None] | None = None,
+    ) -> None:
+        self.system_id = normalize_system_id(system_id)
+        self.path = Path(storage_path)
+        self.on_change = on_change
+
+    def spec(self) -> dict[str, Any]:
+        return get_system_spec(self.system_id)
+
+    def _default_rules(self) -> list[dict[str, Any]]:
+        spec = self.spec()
+        return [
+            normalize_notify_rule(r, system_id=self.system_id)
+            for r in (spec.get("default_rules") or [])
+        ]
+
+    def list_rules(self) -> list[dict[str, Any]]:
+        defaults = self._default_rules()
+        if not self.path.exists():
+            return defaults
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to read notify rules from %s; falling back to defaults", self.path)
+            return defaults
+        raw_rules = raw.get("rules") if isinstance(raw, dict) else raw
+        if not isinstance(raw_rules, list):
+            return defaults
+        builtin_ids = {r["id"] for r in defaults}
+        saved_by_id: dict[str, dict[str, Any]] = {}
+        ordered_custom: list[dict[str, Any]] = []
+        for item in raw_rules:
+            if not isinstance(item, dict):
+                continue
+            norm = normalize_notify_rule(item, system_id=self.system_id)
+            if norm["id"] in builtin_ids:
+                norm["is_builtin"] = True
+                saved_by_id[norm["id"]] = norm
+            else:
+                norm["is_builtin"] = False
+                if norm["id"] not in saved_by_id:
+                    saved_by_id[norm["id"]] = norm
+                    ordered_custom.append(norm)
+        merged: list[dict[str, Any]] = []
+        for d in defaults:
+            merged.append(saved_by_id.get(d["id"], d))
+        merged.extend(ordered_custom)
+        return merged
+
+    def get_rule(self, rule_id: str) -> dict[str, Any] | None:
+        rid = str(rule_id or "").strip()
+        for r in self.list_rules():
+            if r["id"] == rid:
+                return r
+        return None
+
+    def active_rules_for_trigger(self, trigger_type: str) -> list[dict[str, Any]]:
+        tt = str(trigger_type or "").strip()
+        return [r for r in self.list_rules() if r.get("enabled") and r.get("trigger_type") == tt]
+
+    def primary_rule_for_trigger(self, trigger_type: str) -> dict[str, Any] | None:
+        """返回指定触发器下的首选规则（若存在但全部被禁用，返回 None 表示该触发场景已关闭）。"""
+        tt = str(trigger_type or "").strip()
+        matching = [r for r in self.list_rules() if r.get("trigger_type") == tt]
+        if not matching:
+            return None
+        for r in matching:
+            if r.get("enabled"):
+                return r
+        return None
+
+    def has_trigger_configured(self, trigger_type: str) -> bool:
+        tt = str(trigger_type or "").strip()
+        return any(r.get("trigger_type") == tt for r in self.list_rules())
+
+    def derive_todo_flags(self, trigger_type: str = "") -> dict[str, bool]:
+        """根据当前通知规则派生兼容旧版 todo_for_supervisor / todo_for_store 布尔开关。"""
+        rules = [
+            r
+            for r in self.list_rules()
+            if r.get("enabled") and (not trigger_type or r.get("trigger_type") == trigger_type)
+        ]
+        sup_todo = False
+        store_todo = False
+        for r in rules:
+            if r.get("delivery_mode") in ("todo", "both"):
+                roles = set(r.get("recipient_roles") or [])
+                if roles & {"supervisor", "admin", "national"}:
+                    sup_todo = True
+                if "store" in roles:
+                    store_todo = True
+        return {"todo_for_supervisor": sup_todo, "todo_for_store": store_todo}
+
+    def _write_all(self, rules: list[dict[str, Any]], *, actor: str = "管理员") -> list[dict[str, Any]]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = self.path.parent / f".{self.path.name}.lock"
+        with _lock_for_path(self.path), open(lock_file, "a", encoding="utf-8") as lkf:
+            fcntl.flock(lkf, fcntl.LOCK_EX)
+            payload = {
+                "system_id": self.system_id,
+                "updated_at": beijing_now_str(),
+                "updated_by": actor,
+                "rules": rules,
+            }
+            fd, tmp_name = tempfile.mkstemp(prefix=".hc-rules-", suffix=".tmp", dir=str(self.path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+                os.replace(tmp_name, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        if self.on_change is not None:
+            try:
+                self.on_change(rules)
+            except Exception:  # noqa: BLE001
+                logger.exception("on_change hook failed for %s", self.system_id)
+        try:
+            HeroClawClient(self.system_id).sync_rules(rules, manage_path=self.spec().get("manage_path", "/notifications"))
+        except Exception:  # noqa: BLE001
+            pass
+        return rules
+
+    def upsert_rule(self, rule_data: dict[str, Any], *, actor: str = "管理员") -> dict[str, Any]:
+        current = self.list_rules()
+        defaults_by_id = {r["id"]: r for r in self._default_rules()}
+        incoming_id = str(rule_data.get("id") or "").strip()
+        merged_input = dict(rule_data)
+        if incoming_id and incoming_id in defaults_by_id:
+            merged_input["is_builtin"] = True
+        merged_input["updated_at"] = beijing_now_str()
+        merged_input["updated_by"] = actor or "管理员"
+        norm = normalize_notify_rule(merged_input, system_id=self.system_id)
+        if norm["id"] in defaults_by_id:
+            norm["is_builtin"] = True
+
+        replaced = False
+        out: list[dict[str, Any]] = []
+        for item in current:
+            if item["id"] == norm["id"]:
+                out.append(norm)
+                replaced = True
+            else:
+                out.append(item)
+        if not replaced:
+            out.append(norm)
+        self._write_all(out, actor=actor)
+        return norm
+
+    def set_enabled(self, rule_id: str, enabled: bool, *, actor: str = "管理员") -> dict[str, Any] | None:
+        current = self.list_rules()
+        target: dict[str, Any] | None = None
+        for item in current:
+            if item["id"] == str(rule_id or "").strip():
+                item["enabled"] = bool(enabled)
+                item["updated_at"] = beijing_now_str()
+                item["updated_by"] = actor or "管理员"
+                target = item
+                break
+        if target is None:
+            return None
+        self._write_all(current, actor=actor)
+        return target
+
+    def delete_or_reset_rule(self, rule_id: str, *, actor: str = "管理员") -> tuple[bool, str]:
+        """自定义规则直接删除；内置规则恢复出厂默认模板与配置。"""
+        rid = str(rule_id or "").strip()
+        defaults_by_id = {r["id"]: r for r in self._default_rules()}
+        current = self.list_rules()
+        if rid in defaults_by_id:
+            reset_item = copy.deepcopy(defaults_by_id[rid])
+            reset_item["updated_at"] = beijing_now_str()
+            reset_item["updated_by"] = actor or "管理员"
+            out = [reset_item if r["id"] == rid else r for r in current]
+            self._write_all(out, actor=actor)
+            return True, "reset"
+        filtered = [r for r in current if r["id"] != rid]
+        if len(filtered) == len(current):
+            return False, "not_found"
+        self._write_all(filtered, actor=actor)
+        return True, "deleted"
+
+    def sync_from_todo_flags(self, todo_for_supervisor: bool, todo_for_store: bool, *, actor: str = "管理员") -> None:
+        """兼容旧待办开关表单：同步更新首条内置规则的发送方式。"""
+        current = self.list_rules()
+        if not current:
+            return
+        first = current[0]
+        if todo_for_supervisor or todo_for_store:
+            if first["delivery_mode"] == "notify":
+                first["delivery_mode"] = "both"
+        else:
+            if first["delivery_mode"] == "both":
+                first["delivery_mode"] = "notify"
+            elif first["delivery_mode"] == "todo":
+                first["enabled"] = False
+        first["updated_at"] = beijing_now_str()
+        first["updated_by"] = actor
+        self._write_all(current, actor=actor)
+
+
+# --------------------------------------------------------------------------- 统一 HeroClaw HTTP 客户端
+def heroclaw_base_url(env: dict[str, str] | None = None) -> str:
+    e = os.environ if env is None else env
+    if str(e.get("_HEROCLAW_SERVER_INTERNAL") or "").strip() == "1":
+        return ""
+    return str(e.get("MHERO_HEROCLAW_URL") or "").strip().rstrip("/")
+
+
+def heroclaw_service_token(env: dict[str, str] | None = None) -> str:
+    e = os.environ if env is None else env
+    return str(e.get("MHERO_HEROCLAW_TOKEN") or "").strip()
+
+
+def is_heroclaw_enabled(env: dict[str, str] | None = None) -> bool:
+    return bool(heroclaw_base_url(env))
+
+
+class HeroClawClient:
+    """所有业务系统调用 HeroClaw 通知控制台统一接口的轻量客户端。"""
+
+    def __init__(
+        self,
+        system_id: str,
+        *,
+        base_url: str | None = None,
+        token: str | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.system_id = normalize_system_id(system_id)
+        spec = SYSTEM_CATALOG.get(self.system_id) or {}
+        self.system_name = str(spec.get("name") or self.system_id)
+        self.base_url = (heroclaw_base_url() if base_url is None else str(base_url).strip()).rstrip("/")
+        self.token = heroclaw_service_token() if token is None else str(token).strip()
+        self.timeout = float(timeout)
+
+    @property
+    def enabled(self) -> bool:
+        if os.environ.get("_HEROCLAW_SERVER_INTERNAL") == "1" and not self.base_url:
+            return False
+        return bool(self.base_url)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        if not self.base_url:
+            raise RuntimeError("MHERO_HEROCLAW_URL 未配置")
+        url = f"{self.base_url}{path}" if path.startswith("/") else f"{self.base_url}/{path}"
+        headers = {"Accept": "application/json"}
+        body_bytes: bytes | None = None
+        if payload is not None:
+            body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_obj = json.loads(detail)
+                if isinstance(err_obj, dict):
+                    err_msg = str(err_obj.get("error") or err_obj.get("msg") or detail[:240])
+                    raise RuntimeError(f"HeroClaw HTTP {exc.code}: {err_msg}") from exc
+            except ValueError:
+                pass
+            raise RuntimeError(f"HeroClaw HTTP {exc.code}: {detail[:240]}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"HeroClaw 连接失败: {exc.reason}") from exc
+        return json.loads(raw) if raw.strip() else {}
+
+    def send(
+        self,
+        *,
+        channel: str = "notify",
+        sub_type: str = "text",
+        scene: str = "",
+        rule_id: str = "",
+        open_id: str = "",
+        phone: str = "",
+        chat_id: str = "",
+        webhook_url: str = "",
+        recipient_name: str = "",
+        recipient_role: str = "",
+        region: str = "",
+        store_code: str = "",
+        store_name: str = "",
+        biz_key: str = "",
+        title: str = "",
+        text: str = "",
+        card: dict[str, Any] | None = None,
+        file_path: str | Path | None = None,
+        file_name: str = "",
+        file_bytes: bytes | None = None,
+        todo: dict[str, Any] | None = None,
+        dry_run: bool = False,
+        event_uid: str = "",
+    ) -> dict[str, Any]:
+        """调用 HeroClaw 统一发送接口 `/api/v1/notify/send`。"""
+        payload: dict[str, Any] = {
+            "system_id": self.system_id,
+            "system_name": self.system_name,
+            "channel": channel,
+            "sub_type": sub_type,
+            "scene": scene,
+            "rule_id": rule_id,
+            "open_id": str(open_id or "").strip(),
+            "phone": normalize_mobile(phone),
+            "chat_id": str(chat_id or "").strip(),
+            "webhook_url": str(webhook_url or "").strip(),
+            "recipient_name": str(recipient_name or "").strip(),
+            "recipient_role": str(recipient_role or "").strip(),
+            "region": str(region or "").strip(),
+            "store_code": str(store_code or "").strip(),
+            "store_name": str(store_name or "").strip(),
+            "biz_key": str(biz_key or "").strip(),
+            "title": str(title or "").strip(),
+            "text": str(text or ""),
+            "dry_run": bool(dry_run),
+            "event_uid": str(event_uid or "").strip(),
+        }
+        if card is not None:
+            payload["card"] = card
+        if file_path is not None:
+            p = Path(file_path)
+            payload["file_name"] = file_name or p.name
+            payload["file_b64"] = base64.b64encode(p.read_bytes()).decode("ascii")
+        elif file_bytes is not None:
+            payload["file_name"] = file_name or "report.xlsx"
+            payload["file_b64"] = base64.b64encode(file_bytes).decode("ascii")
+        if todo is not None:
+            payload["todo"] = todo
+        return self._request("POST", "/api/v1/notify/send", payload, timeout=60.0 if "file_b64" in payload else self.timeout)
+
+    def send_text(
+        self,
+        open_id: str = "",
+        text: str = "",
+        *,
+        phone: str = "",
+        scene: str = "",
+        rule_id: str = "",
+        title: str = "",
+        recipient_name: str = "",
+        recipient_role: str = "",
+        region: str = "",
+        store_code: str = "",
+        store_name: str = "",
+        biz_key: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return self.send(
+            channel="notify",
+            sub_type="text",
+            scene=scene,
+            rule_id=rule_id,
+            open_id=open_id,
+            phone=phone,
+            recipient_name=recipient_name,
+            recipient_role=recipient_role,
+            region=region,
+            store_code=store_code,
+            store_name=store_name,
+            biz_key=biz_key,
+            title=title,
+            text=text,
+            dry_run=dry_run,
+        )
+
+    def send_card(
+        self,
+        open_id: str = "",
+        card: dict[str, Any] | None = None,
+        *,
+        phone: str = "",
+        scene: str = "",
+        rule_id: str = "",
+        title: str = "",
+        recipient_name: str = "",
+        recipient_role: str = "",
+        region: str = "",
+        store_code: str = "",
+        store_name: str = "",
+        biz_key: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return self.send(
+            channel="notify",
+            sub_type="interactive",
+            scene=scene,
+            rule_id=rule_id,
+            open_id=open_id,
+            phone=phone,
+            recipient_name=recipient_name,
+            recipient_role=recipient_role,
+            region=region,
+            store_code=store_code,
+            store_name=store_name,
+            biz_key=biz_key,
+            title=title,
+            card=card or {},
+            dry_run=dry_run,
+        )
+
+    def send_file(
+        self,
+        open_id: str,
+        file_path: str | Path,
+        *,
+        scene: str = "",
+        rule_id: str = "",
+        recipient_name: str = "",
+        recipient_role: str = "",
+        region: str = "",
+        store_code: str = "",
+        store_name: str = "",
+        biz_key: str = "",
+    ) -> dict[str, Any]:
+        return self.send(
+            channel="notify",
+            sub_type="file",
+            scene=scene or "报表附件下发",
+            rule_id=rule_id,
+            open_id=open_id,
+            recipient_name=recipient_name,
+            recipient_role=recipient_role,
+            region=region,
+            store_code=store_code,
+            store_name=store_name,
+            biz_key=biz_key,
+            title=Path(file_path).name,
+            file_path=file_path,
+        )
+
+    def send_chat_text(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        scene: str = "",
+        rule_id: str = "",
+        title: str = "",
+        biz_key: str = "",
+    ) -> dict[str, Any]:
+        return self.send(
+            channel="notify",
+            sub_type="chat_text",
+            scene=scene,
+            rule_id=rule_id,
+            chat_id=chat_id,
+            recipient_name="飞书群组",
+            recipient_role="group",
+            biz_key=biz_key,
+            title=title,
+            text=text,
+        )
+
+    def send_chat_card(
+        self,
+        chat_id: str,
+        card: dict[str, Any],
+        *,
+        scene: str = "",
+        rule_id: str = "",
+        title: str = "",
+        biz_key: str = "",
+    ) -> dict[str, Any]:
+        return self.send(
+            channel="notify",
+            sub_type="chat_card",
+            scene=scene,
+            rule_id=rule_id,
+            chat_id=chat_id,
+            recipient_name="飞书群组",
+            recipient_role="group",
+            biz_key=biz_key,
+            title=title,
+            card=card,
+        )
+
+    def send_webhook(
+        self,
+        webhook_url: str,
+        payload: dict[str, Any],
+        *,
+        scene: str = "",
+        rule_id: str = "",
+        title: str = "",
+        biz_key: str = "",
+    ) -> dict[str, Any]:
+        card = payload.get("card") if isinstance(payload.get("card"), dict) else payload
+        return self.send(
+            channel="notify",
+            sub_type="webhook",
+            scene=scene,
+            rule_id=rule_id,
+            webhook_url=webhook_url,
+            recipient_name="飞书群组机器人",
+            recipient_role="group",
+            biz_key=biz_key,
+            title=title,
+            card=card,
+        )
+
+    def patch_card(self, message_id: str, card: dict[str, Any], *, scene: str = "更新交互卡片状态") -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/v1/notify/card/patch",
+            {
+                "system_id": self.system_id,
+                "system_name": self.system_name,
+                "scene": scene,
+                "message_id": str(message_id or "").strip(),
+                "card": card,
+            },
+        )
+
+    def dispatch_todo(
+        self,
+        *,
+        action: str = "create",
+        existing_task_guid: str = "",
+        task_guid: str = "",
+        summary: str = "",
+        description: str = "",
+        assignee_open_ids: Sequence[str] = (),
+        follower_open_ids: Sequence[str] = (),
+        due_at: Any = None,
+        is_all_day: bool = False,
+        origin_name: str = "",
+        origin_url: str = "",
+        origin_title: str = "前往处理",
+        dedup_key: str = "",
+        mode: int = 2,
+        reminder_minutes: int | None = None,
+        scene: str = "",
+        rule_id: str = "",
+        recipient_name: str = "",
+        recipient_role: str = "",
+        region: str = "",
+        store_code: str = "",
+        store_name: str = "",
+        biz_key: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        if action == "complete":
+            return self._request(
+                "POST",
+                "/api/v1/notify/todo/complete",
+                {
+                    "system_id": self.system_id,
+                    "system_name": self.system_name,
+                    "scene": scene or "待办自动闭环",
+                    "task_guid": str(task_guid or existing_task_guid or "").strip(),
+                    "biz_key": str(biz_key or dedup_key or "").strip(),
+                    "dry_run": bool(dry_run),
+                },
+            )
+        due_val = due_at.isoformat() if hasattr(due_at, "isoformat") else (str(due_at) if due_at is not None else "")
+        first_oid = next((str(x).strip() for x in assignee_open_ids if str(x).strip()), "")
+        return self.send(
+            channel="todo",
+            sub_type=f"todo_{action}",
+            scene=scene or origin_name or self.system_name,
+            rule_id=rule_id,
+            open_id=first_oid,
+            recipient_name=recipient_name,
+            recipient_role=recipient_role,
+            region=region,
+            store_code=store_code,
+            store_name=store_name,
+            biz_key=biz_key or dedup_key,
+            title=summary,
+            text=description,
+            todo={
+                "action": action,
+                "existing_task_guid": str(existing_task_guid or "").strip(),
+                "task_guid": str(task_guid or "").strip(),
+                "summary": summary,
+                "description": description,
+                "assignee_open_ids": [str(x).strip() for x in assignee_open_ids if str(x).strip()],
+                "follower_open_ids": [str(x).strip() for x in follower_open_ids if str(x).strip()],
+                "due_at": due_val,
+                "is_all_day": bool(is_all_day),
+                "origin_name": origin_name or self.system_name,
+                "origin_url": origin_url,
+                "origin_title": origin_title,
+                "system": self.system_id,
+                "dedup_key": dedup_key,
+                "mode": int(mode),
+                "reminder_minutes": reminder_minutes,
+            },
+            dry_run=dry_run,
+        )
+
+    def resolve_phones(self, phones: Sequence[str]) -> dict[str, str]:
+        clean = []
+        seen = set()
+        for p in phones:
+            d = normalize_mobile(p)
+            if len(d) == 11 and d.startswith("1") and d not in seen:
+                seen.add(d)
+                clean.append(d)
+        if not clean:
+            return {}
+        resp = self._request(
+            "POST",
+            "/api/v1/notify/resolve-phones",
+            {"system_id": self.system_id, "phones": clean},
+        )
+        mapping = resp.get("resolved")
+        return {str(k): str(v) for k, v in mapping.items() if k and v} if isinstance(mapping, dict) else {}
+
+    def sync_rules(self, rules: list[dict[str, Any]], *, manage_path: str = "/notifications") -> bool:
+        if not self.enabled:
+            return False
+        try:
+            self._request(
+                "PUT",
+                f"/api/v1/systems/{urllib.parse.quote(self.system_id)}/rules",
+                {
+                    "system_id": self.system_id,
+                    "system_name": self.system_name,
+                    "manage_path": manage_path,
+                    "rules": rules,
+                },
+                timeout=6.0,
+            )
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def fetch_recent_logs(self, *, limit: int = 15) -> dict[str, Any]:
+        if not self.enabled:
+            return {"logs": [], "summary": {}}
+        try:
+            q = urllib.parse.urlencode({"system": self.system_id, "limit": int(limit)})
+            return self._request("GET", f"/api/v1/logs?{q}", timeout=5.0)
+        except Exception:  # noqa: BLE001
+            return {"logs": [], "summary": {}}
+
+
+def dispatch_rule_to_recipients(
+    store: NotifyConfigStore,
+    rule: dict[str, Any],
+    *,
+    context: dict[str, Any],
+    recipients: Sequence[dict[str, Any]],
+    client: HeroClawClient | None = None,
+    fallback_send_notify: Callable[[dict[str, Any], str, str, dict[str, Any] | None], Any] | None = None,
+    todo_client: Any | None = None,
+    origin_url: str = "",
+    biz_key: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """按一条已配置的通知规则（模板、接收角色、额外指定人员、发送方式 notify/todo/both）统一执行投递。"""
+    hc = client or HeroClawClient(store.system_id)
+    spec = store.spec()
+    delivery_mode = str(rule.get("delivery_mode") or "notify")
+    do_notify = delivery_mode in ("notify", "both")
+    do_todo = delivery_mode in ("todo", "both")
+    allowed_roles = set(rule.get("recipient_roles") or [])
+
+    title = render_template_text(rule.get("title_template", ""), context, system_id=store.system_id)
+    body = render_template_text(rule.get("body_template", ""), context, system_id=store.system_id)
+    todo_summary = render_template_text(rule.get("todo_summary_template", ""), context, system_id=store.system_id)
+    card_obj = (
+        build_simple_feishu_card(title, body, footer=f"{spec['name']} · HeroClaw")
+        if rule.get("msg_format") == "card"
+        else None
+    )
+
+    # 汇总目标接收人（按规则勾选角色过滤 + 规则额外指定手机号接收人）
+    targets: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    for r in recipients:
+        role = str(r.get("role") or "").strip()
+        if role == "manager":
+            role = "store"
+        if allowed_roles and role and role not in allowed_roles:
+            continue
+        oid = str(r.get("open_id") or "").strip()
+        phone = normalize_mobile(r.get("phone") or "")
+        chat_id = str(r.get("chat_id") or "").strip()
+        webhook_url = str(r.get("webhook_url") or "").strip()
+        key = oid or phone or chat_id or webhook_url
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        targets.append(
+            {
+                "name": str(r.get("name") or "").strip(),
+                "role": role or "store",
+                "open_id": oid,
+                "phone": phone,
+                "chat_id": chat_id,
+                "webhook_url": webhook_url,
+            }
+        )
+
+    for custom in rule.get("custom_recipients") or []:
+        ph = normalize_mobile(custom.get("phone") or "")
+        if ph and ph not in seen_keys:
+            seen_keys.add(ph)
+            targets.append(
+                {
+                    "name": str(custom.get("name") or f"尾号{ph[-4:]}").strip(),
+                    "role": "national",
+                    "open_id": "",
+                    "phone": ph,
+                    "chat_id": "",
+                    "webhook_url": "",
+                }
+            )
+
+    grp_target = str(rule.get("group_target") or "").strip()
+    if "group" in allowed_roles and grp_target and grp_target not in seen_keys:
+        seen_keys.add(grp_target)
+        is_hook = grp_target.startswith("http://") or grp_target.startswith("https://")
+        targets.append(
+            {
+                "name": "目标飞书群组",
+                "role": "group",
+                "open_id": "",
+                "phone": "",
+                "chat_id": "" if is_hook else grp_target,
+                "webhook_url": grp_target if is_hook else "",
+            }
+        )
+
+    today_str = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+    due_at = f"{today_str} {rule.get('todo_due_time') or '18:00'}:00"
+    region_val = str(context.get("区域") or context.get("region") or "")
+    store_code_val = str(context.get("门店编码") or context.get("store_code") or "")
+    store_name_val = str(context.get("门店名称") or context.get("store_name") or context.get("store") or "")
+
+    notify_sent = 0
+    todo_sent = 0
+    errors: list[str] = []
+
+    for tgt in targets:
+        is_group = bool(tgt["chat_id"] or tgt["webhook_url"] or tgt["role"] == "group")
+        if hc.enabled:
+            try:
+                effective_channel = "notify" if is_group else delivery_mode
+                sub_t = (
+                    "webhook"
+                    if tgt["webhook_url"]
+                    else ("chat_card" if card_obj else "chat_text")
+                    if tgt["chat_id"]
+                    else ("interactive" if card_obj else "text")
+                )
+                todo_payload = None
+                if do_todo and not is_group:
+                    todo_payload = {
+                        "action": "upsert",
+                        "summary": todo_summary,
+                        "description": body,
+                        "due_at": due_at,
+                        "origin_name": spec["name"],
+                        "origin_url": origin_url,
+                        "system": store.system_id,
+                        "dedup_key": f"{rule['id']}:{biz_key or today_str}:{tgt['open_id'] or tgt['phone']}",
+                    }
+                res = hc.send(
+                    channel=effective_channel,
+                    sub_type=sub_t,
+                    scene=rule["name"],
+                    rule_id=rule["id"],
+                    open_id=tgt["open_id"],
+                    phone=tgt["phone"],
+                    chat_id=tgt["chat_id"],
+                    webhook_url=tgt["webhook_url"],
+                    recipient_name=tgt["name"],
+                    recipient_role=tgt["role"],
+                    region=region_val,
+                    store_code=store_code_val,
+                    store_name=store_name_val,
+                    biz_key=biz_key,
+                    title=title,
+                    text=body,
+                    card=card_obj,
+                    todo=todo_payload,
+                    dry_run=dry_run,
+                )
+                if res.get("notify_ok"):
+                    notify_sent += 1
+                if res.get("todo_ok"):
+                    todo_sent += 1
+                if not res.get("ok") and res.get("error"):
+                    errors.append(str(res["error"]))
+                continue
+            except Exception as exc:  # noqa: BLE001
+                if fallback_send_notify is None and todo_client is None:
+                    errors.append(str(exc))
+                    continue
+
+        # 离线单测或未启用 HeroClaw URL 时的本地回退
+        if dry_run:
+            if do_notify:
+                notify_sent += 1
+            if do_todo and not is_group:
+                todo_sent += 1
+            continue
+        if do_notify and fallback_send_notify is not None:
+            try:
+                fallback_send_notify(tgt, title, body, card_obj)
+                notify_sent += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+        if do_todo and not is_group and todo_client is not None and tgt["open_id"]:
+            try:
+                tr = todo_client.upsert_todo(
+                    "",
+                    summary=todo_summary,
+                    assignee_open_ids=[tgt["open_id"]],
+                    description=body,
+                    due_at=due_at,
+                    origin_name=spec["name"],
+                    origin_url=origin_url,
+                    system=store.system_id,
+                    dedup_key=f"{rule['id']}:{biz_key or today_str}:{tgt['open_id']}",
+                )
+                if getattr(tr, "ok", False):
+                    todo_sent += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+
+    return {
+        "ok": not errors,
+        "rule_id": rule["id"],
+        "delivery_mode": delivery_mode,
+        "targets": len(targets),
+        "notify_sent": notify_sent,
+        "todo_sent": todo_sent,
+        "errors": errors,
+    }
