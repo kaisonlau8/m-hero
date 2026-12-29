@@ -27,6 +27,8 @@ def test_boardui_collapse_arrow_and_standard_chevron_contract():
     assert "width: 22px;" in css and "border-radius: 6px;" in css
     assert "padding: 7px 38px 7px 12px;" in css and "line-height: 20px;" in css
     assert ".ant-modal-body {\n  padding: 24px;" in css
+    # 原生 Ant Design 5.x React 弹窗（.ant-modal-root）不加 .is-open，避免出现动画结束后被 opacity:0 隐藏
+    assert ".ant-modal-root .ant-modal-mask,\n.ant-modal-root .ant-modal {\n  opacity: 1;\n  transform: none;\n}" in css
     assert ".ant-mb-3 { margin-bottom: var(--ant-space-3); }" in css
     # 危险按钮不自动追加尾随右箭头，按钮内链图标清零额外左外边距
     assert "isDangerBtn" in js
