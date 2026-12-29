@@ -262,7 +262,7 @@ _PANEL_CSS = """
 
 .hc-tag { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap; }
 .hc-tag-notify { background: #eff6ff; color: #1d4ed8; }
-.hc-tag-todo { background: #f3e8ff; color: #7e22ce; }
+.hc-tag-todo { background: #fff7ed; color: #b45309; }
 .hc-tag-both { background: #ecfdf5; color: #047857; }
 .hc-tag-on { background: #dcfce7; color: #15803d; }
 .hc-tag-off { background: #f3f4f6; color: #6b7280; }
@@ -347,7 +347,7 @@ _PANEL_CSS = """
 
 .hc-live-preview {
   padding: 14px 16px; border-radius: 12px;
-  background: linear-gradient(180deg, #f4f8ff 0%, #f9fbff 100%);
+  background: var(--color-background-secondary-default, #f8fafc);
   border: 1px solid #dbeafe; display: flex; flex-direction: column; gap: 10px;
 }
 .hc-live-preview-title { font-size: 12.5px; font-weight: 600; color: #1d4ed8; display: flex; align-items: center; gap: 6px; }
