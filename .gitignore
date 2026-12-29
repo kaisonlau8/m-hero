@@ -16,6 +16,10 @@ assistant_APP_Analysis/
 m-hero-assistant-app/
 m-hero-customer-profile/
 m-hero-stores/
+m-hero-contacts/
+m-hero-groups/
+m-hero-mcp/
+m-hero-heroclaw/
 packages/
 **/.env
 __pycache__/
