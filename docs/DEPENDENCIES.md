@@ -4,9 +4,9 @@
 
 | 项目 | 运行时 | 依赖其他 m-hero 项目 | 外部依赖 | 共享资源 |
 |------|--------|----------------------|----------|----------|
-| accident-vehicle-reminder | Python / Flask | — | DMS、飞书应用 | `dms-shared-session` |
-| m-hero-vip-custom-alert | Python / Flask | — | DMS、飞书多维表 / HeroClaw | `dms-shared-session` |
-| mhero_district_form | Python / Flask + FastAPI | — | DMS、飞书群 Webhook | `dms-shared-session` |
+| accident-vehicle-reminder | Python / Flask | mhero_district_form（DMS 数据中台）、m-hero-contacts | 飞书应用 | `MHERO_DMS_DATA_DIR` / `:9003` |
+| m-hero-vip-custom-alert | Python / Flask | mhero_district_form（DMS 数据中台）、m-hero-contacts | 飞书多维表 / HeroClaw | `MHERO_DMS_DATA_DIR` / `:9003` |
+| mhero_district_form | Python / Flask + FastAPI | m-hero-contacts | DMS、飞书群 Webhook | `dms-shared-session`、`MHERO_DMS_DATA_DIR` |
 | m-hero-store-timeout-audit | **已下线** | 原依赖 feishu-bitable-middleware | — | — |
 | store-timeout-cleaner | Python / Flask | scrm-api（接口文档 / 可回读其 `.env`） | 企微 SCRM 生产 OpenAPI | — |
 | m-hero-hub | Python / Flask | 无代码依赖，仅链接各控制台 URL | Cloudflare Tunnel | — |
@@ -15,31 +15,16 @@
 | m-hero-assistant-app | **已下线** | — | 原飞书 HeroClaw 应用消息 | — |
 | scrm-api | 文档仓（无服务） | — | 企微 SCRM 生产 OpenAPI | — |
 
-## 共享 DMS 浏览器（运行时耦合）
+## DMS 数据中台（单一采集宿主）
 
-以下三者**运行时强耦合**，共用同一 Chromium 进程与 profile：
+所有 DMS 登录会话、会话保活、自动补登录与页面导出统一收归 **DMS 数据同步控制台（`mhero_district_form` `:9003`）**，各业务系统仅通过共享中台目录 `MHERO_DMS_DATA_DIR` 或中台 REST API（`MHERO_DMS_URL` `:9003/api/v1/*`）获取结构化数据或工作簿：
 
-```text
-accident-vehicle-reminder  ──┐
-m-hero-vip-custom-alert    ──┼── DFMC_DMS_SESSION_HOME
-mhero_district_form        ──┘         │
-                                       ▼
-                         /Users/i/dms-shared-session
-                           .browser-profile/
-                           .runtime/
-                             browser-state.json
-                             keepalive-state.json
-                             exporting.lock
-                             crawl_schedule.json
-                             crawl_registry.json
-```
-
-| 能力 | 事故车 | VIP | 区域报表 |
-|------|--------|-----|----------|
-| 启动 / 断开浏览器 | ✅ | ✅ | ❌（只附着） |
-| 保活强刷进程 | ✅（主） | ✅（可拉起） | ❌ |
-| 定时爬取 | 10:00 / 17:00 | 09:00 | 08:30 |
-| 导出互斥锁 | ✅ | ✅ | ✅ |
+| 能力 | DMS 数据同步控制台 (`:9003`) | 事故车 (`:9000`) | VIP (`:9002`) | 区域报表 (`:9013`) |
+|------|------------------------------|------------------|---------------|--------------------|
+| 启动 / 断开 DMS 浏览器 | ✅ | ❌ | ❌ | ❌ |
+| 保活强刷与自动补登录 | ✅（唯一） | ❌ | ❌ | ❌ |
+| DMS 数据采集 | 08:30 / 09:50 / 16:50 + 按需 | ❌（从中台取数） | ❌（从中台取数） | ❌（读 reportdb） |
+| 导出互斥锁 | ✅ | — | — | — |
 
 权威说明：[SHARED_DMS_BROWSER.md](SHARED_DMS_BROWSER.md)。
 

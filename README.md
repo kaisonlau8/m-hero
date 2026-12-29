@@ -39,7 +39,8 @@
 |------|------|------|
 | 事故车提醒 | `http://127.0.0.1:9000` | accident-vehicle-reminder |
 | VIP 保养提醒 | `http://127.0.0.1:9002` | m-hero-vip-custom-alert |
-| 区域报表 | `http://127.0.0.1:9003` | mhero_district_form |
+| DMS 数据同步控制台 | `http://127.0.0.1:9003` | mhero_district_form |
+| 区域报表 | `http://127.0.0.1:9013` | mhero_district_form |
 | 超时机器人统计 | `http://127.0.0.1:5001` | store-timeout-cleaner |
 | 控制台黄页 | `http://127.0.0.1:9004` | m-hero-hub |
 | NSS 问卷提醒 | `http://127.0.0.1:9005` | NSS_Questionnaire_Reminder |
@@ -95,7 +96,7 @@ flowchart TB
 
 要点：
 
-1. **事故车 / VIP / 区域报表** 共用一套 Playwright Chromium 与保活强刷；由时刻表 + 爬取登记保护，避免强刷打断导出。详见 [SHARED_DMS_BROWSER.md](docs/SHARED_DMS_BROWSER.md)。
+1. **DMS 数据同步控制台（`mhero_district_form` `:9003`）** 作为统一 DMS 数据中台，唯一托管 DMS 浏览器会话、保活强刷、自动补登录与全部 DMS 数据同步任务（08:30 区域报表 7 表及保养提醒、09:50/16:50 事故维修工单）；**事故车提醒（`:9000`）**、**VIP 保养提醒（`:9002`）**、**区域报表（`:9013`）**、**NSS 问卷提醒（`:9005`）** 均直接从该数据中台取数，不再各自启动 DMS 爬虫。详见 [SHARED_DMS_BROWSER.md](docs/SHARED_DMS_BROWSER.md)。
 2. **门店超时审计** 已于 2026-08-13 下线（原 `:3001` / pm2 `store-audit`）；代码仓保留，不再跑服务。
 3. **超时机器人统计** 调企微 SCRM OpenAPI 拉客户群，不爬 DMS。
 4. **黄页** 只做入口聚合与本地探活，无业务数据依赖。

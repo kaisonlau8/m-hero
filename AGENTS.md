@@ -21,9 +21,9 @@
 
 | 目录 | 本地 | 职责 | DMS 浏览器 |
 |------|------|------|------------|
-| `accident-vehicle-reminder/` | `:9000` | 事故车提醒 10:00 / 17:00 | 共享会话（可启停保活） |
-| `m-hero-vip-custom-alert/` | `:9002` | VIP 保养提醒 09:00 | 共享会话 |
-| `mhero_district_form/` | `:9003` | 区域报表 08:30 | 共享会话（只附着） |
+| `accident-vehicle-reminder/` | `:9000` | 事故车提醒 10:00 / 17:00（从 DMS 数据中台取数） | 不用 |
+| `m-hero-vip-custom-alert/` | `:9002` | VIP 保养提醒 09:00（从 DMS 数据中台取数） | 不用 |
+| `mhero_district_form/` | `:9003` / `:9013` | **DMS 数据同步控制台**（`:9003`，数据中台）与区域报表（`:9013`） | 唯一托管会话与保活 |
 | `m-hero-store-timeout-audit/` | — | **已下线**（原 `:3001` / pm2 `store-audit`） | 不用 |
 | `store-timeout-cleaner/` | `:5001` | 超时机器人统计（SCRM 00:00 / 12:00） | 不用 |
 | `m-hero-hub/` | `:9004` | 控制台黄页 | 不用 |
@@ -42,10 +42,9 @@
 
 | 时间 | id | 项目 |
 |------|-----|------|
-| 08:30 | `district-form` | 区域报表 |
-| 09:00 | `vip-alert` | VIP |
-| 10:00 | `accident-morning` | 事故车上午 |
-| 17:00 | `accident-evening` | 事故车下午 |
+| 08:30 | `district-form` | DMS 数据同步控制台（区域报表 7 表 + 保养提醒） |
+| 09:50 | `accident-morning` | DMS 数据同步控制台（事故维修工单上午同步） |
+| 16:50 | `accident-evening` | DMS 数据同步控制台（事故维修工单下午同步） |
 
 强刷保护：开跑前 **3 分钟**起禁 origin 强刷（`https://m-dms.dfmc.com.cn/`），直至爬取登记结束；到点未开跑最多再等 **45 分钟**。细节见 `docs/SHARED_DMS_BROWSER.md`。
 
@@ -55,8 +54,8 @@
 
 1. **禁止把公网域名 / 完整 Tunnel hostname 写入仓库**（README、示例、代码默认值、提交说明皆不可）。文档只写本地端口或 `<your-hostname>`。公网跳转放未入库文件（如 `m-hero-hub/config/services.local.json`）。
 2. **禁止提交密钥**：`.env`、`APP_SECRET`、Webhook 真值、飞书 token、`list.xlsx` 含手机号等。
-3. **共享浏览器**：三爬虫共用一套 Chromium；勿随意「断开连接」或 `pkill` 共享 profile；勿并行导出。
-4. **`dfmc_browser_utils.py` / `keepalive_browser.py`** 在三仓有副本，改一处要评估是否同步。
+3. **DMS 会话单一宿主**：仅 `mhero_district_form`（`:9003` DMS 数据同步控制台）托管 Chromium、保活与自动补登录；下游系统通过 `MHERO_DMS_DATA_DIR` / `MHERO_DMS_URL` 读取中台数据，不再各自连接 DMS 浏览器。
+4. **`dfmc_browser_utils.py` / `keepalive_browser.py` / `dms_auto_login.py`** 统一收归 `mhero_district_form/scripts/`。
 5. **Git**：改哪个业务就在哪个子仓提交；顶层 `m-hero` 仓默认只提交文档类文件（业务目录在顶层 `.gitignore` 中）。
 6. **时区**：调度与日志按北京时间（`Asia/Shanghai`）。
 

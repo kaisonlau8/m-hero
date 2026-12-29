@@ -1,6 +1,6 @@
-# 共享 DMS 浏览器与强刷保护
+# DMS 数据同步控制台 · 浏览器会话与强刷保护
 
-事故车提醒、VIP 保养提醒、区域报表自动化共用 **一套** Playwright Chromium + CDP 会话。
+**DMS 数据同步控制台（`mhero_district_form` `:9003`）** 作为统一 DMS 数据中台，唯一托管 Playwright Chromium + CDP 会话、保活强刷、自动补登录与全部 DMS 数据采集任务；事故车提醒、VIP 保养提醒、区域报表、NSS 问卷提醒均从该中台取数，不再各自连接 DMS 浏览器。
 
 ## 环境变量
 
@@ -27,12 +27,15 @@ $DFMC_DMS_SESSION_HOME/
     session_events.jsonl         # 退出登录与状态变化（收集用）
 ```
 
-实现代码（三仓各有一份副本，应保持同步）：
+实现代码（统一收归 `mhero_district_form`）：
 
-- `accident-vehicle-reminder/scripts/dfmc_browser_utils.py`
-- `m-hero-vip-custom-alert/scripts/dfmc_browser_utils.py`
 - `mhero_district_form/scripts/dfmc_browser_utils.py`
-- 保活：`*/scripts/keepalive_browser.py`
+- `mhero_district_form/scripts/keepalive_browser.py`
+- `mhero_district_form/scripts/dms_auto_login.py`
+- `mhero_district_form/scripts/dms_hub.py`
+- `mhero_district_form/scripts/crawl_district_reports.py`
+- `mhero_district_form/scripts/crawl_maintenance_reminder.py`
+- `mhero_district_form/scripts/crawl_accident_orders.py`
 
 ---
 
