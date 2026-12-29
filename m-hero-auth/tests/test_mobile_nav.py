@@ -10,6 +10,27 @@ def test_shared_css_and_auth_copy_match():
     css = (DS / "antd-lite.css").read_text(encoding="utf-8")
     assert css == (AUTH_DS / "antd-lite.css").read_text(encoding="utf-8")
     assert (DS / "cards.js").read_text(encoding="utf-8") == (AUTH_DS / "cards.js").read_text(encoding="utf-8")
+    assert (DS / "sprite.svg").read_text(encoding="utf-8") == (AUTH_DS / "sprite.svg").read_text(encoding="utf-8")
+
+
+def test_boardui_collapse_arrow_and_standard_chevron_contract():
+    css = (DS / "antd-lite.css").read_text(encoding="utf-8")
+    js = (DS / "cards.js").read_text(encoding="utf-8")
+    sprite = (DS / "sprite.svg").read_text(encoding="utf-8")
+    # 所有方向 chevron 统一采用柔和 BoardUI 20x20 圆角线性路径，零实心倒三角
+    for sym in ("i-down", "i-up", "i-left", "i-right", "i-caret-down", "i-caret-up"):
+        assert f'<symbol id="{sym}" viewBox="0 0 20 20">' in sprite
+    assert "▼" not in sprite and "▾" not in sprite
+    assert "▼" not in css and "▾" not in css
+    # 折叠面板箭头统一 22x22 圆角方块线性箭头 + 下拉垂直居中 + Modal 24px 留白 + ant-mb-3
+    assert ".ds-collapse-arrow" in css
+    assert "width: 22px;" in css and "border-radius: 6px;" in css
+    assert "padding: 7px 38px 7px 12px;" in css and "line-height: 20px;" in css
+    assert ".ant-modal-body {\n  padding: 24px;" in css
+    assert ".ant-mb-3 { margin-bottom: var(--ant-space-3); }" in css
+    # 危险按钮不自动追加尾随右箭头，按钮内链图标清零额外左外边距
+    assert "isDangerBtn" in js
+    assert ":is(.ant-btn, .btn) > .ds-link-icon { margin-left: 0;" in css
 
 
 def test_mobile_drawer_breakpoint_and_motion():
