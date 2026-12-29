@@ -1,6 +1,6 @@
 # DMS 数据同步控制台 · 浏览器会话与强刷保护
 
-**DMS 数据同步控制台（`mhero_district_form` `:9003`）** 作为统一 DMS 数据中台，唯一托管 Playwright Chromium + CDP 会话、保活强刷、自动补登录与全部 DMS 数据采集任务；事故车提醒、VIP 保养提醒、区域报表、NSS 问卷提醒均从该中台取数，不再各自连接 DMS 浏览器。
+**DMS 数据同步控制台（`mhero_district_form` `:9003`）** 作为统一 DMS 数据中台，唯一托管 Playwright Chromium + CDP 会话、保活强刷、自动补登录与全部 DMS 数据采集任务；事故车提醒、VIP 保养提醒、区域报表、NSS 问卷提醒、门店与用户分群均从该中台取数，不再各自连接 DMS 浏览器。
 
 ## 环境变量
 
@@ -36,6 +36,7 @@ $DFMC_DMS_SESSION_HOME/
 - `mhero_district_form/scripts/crawl_district_reports.py`
 - `mhero_district_form/scripts/crawl_maintenance_reminder.py`
 - `mhero_district_form/scripts/crawl_accident_orders.py`
+- `mhero_district_form/scripts/crawl_customer_vehicles.py`
 
 ---
 
@@ -47,10 +48,9 @@ $DFMC_DMS_SESSION_HOME/
 
 | id | 名称 | 计划时间 | 所属项目 / owner | 典型任务 |
 |----|------|----------|-------------------|----------|
-| `district-form` | 区域报表 | **08:30** | `mhero_district_form` | launchd pipeline，爬 7 份源表并出报表 |
-| `vip-alert` | VIP保养提醒 | **09:00** | `vip_maintenance_reminder` | 导出保养提醒 → 匹配发送 |
-| `accident-morning` | 事故车上午任务 | **10:00** | `crawl_maintenance_orders` | 爬维修工单 + 告警 |
-| `accident-evening` | 事故车下午报表 | **17:00** | `crawl_maintenance_orders` | 爬维修工单 + 报表 |
+| `district-form` | 区域报表与保养提醒同步 | **08:30** | `mhero_district_form`, `dms_data_hub` | 同步 7 份源表并发布保养提醒、备件与服务明细 + 门店区域归属 |
+| `accident-morning` | 事故维修工单上午同步 | **09:50** | `dms_data_hub` | 同步近 30 天事故维修工单至中台（供 10:00 事故车提醒使用） |
+| `accident-evening` | 事故维修工单下午同步 | **16:50** | `dms_data_hub` | 同步近 30 天事故维修工单至中台（供 17:00 事故车日报使用） |
 
 ### 保护窗口参数
 
@@ -105,30 +105,23 @@ $DFMC_DMS_SESSION_HOME/
   "entries": [
     {
       "id": "district-form",
-      "name": "区域报表",
+      "name": "区域报表与保养提醒同步",
       "time": "08:30",
-      "owners": ["mhero_district_form"],
-      "enabled": true
-    },
-    {
-      "id": "vip-alert",
-      "name": "VIP保养提醒",
-      "time": "09:00",
-      "owners": ["vip_maintenance_reminder"],
+      "owners": ["mhero_district_form", "dms_data_hub"],
       "enabled": true
     },
     {
       "id": "accident-morning",
-      "name": "事故车上午任务",
-      "time": "10:00",
-      "owners": ["crawl_maintenance_orders"],
+      "name": "事故维修工单上午同步",
+      "time": "09:50",
+      "owners": ["dms_data_hub"],
       "enabled": true
     },
     {
       "id": "accident-evening",
-      "name": "事故车下午报表",
-      "time": "17:00",
-      "owners": ["crawl_maintenance_orders"],
+      "name": "事故维修工单下午同步",
+      "time": "16:50",
+      "owners": ["dms_data_hub"],
       "enabled": true
     }
   ]

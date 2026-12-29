@@ -10,7 +10,8 @@
 | m-hero-store-timeout-audit | **已下线** | 原依赖 feishu-bitable-middleware | — | — |
 | store-timeout-cleaner | Python / Flask | scrm-api（接口文档 / 可回读其 `.env`） | 企微 SCRM 生产 OpenAPI | — |
 | m-hero-hub | Python / Flask | 无代码依赖，仅链接各控制台 URL | Cloudflare Tunnel | — |
-| NSS_Questionnaire_Reminder | Python / Flask | m-hero-contacts | 飞书 HeroClaw | — |
+| NSS_Questionnaire_Reminder | Python / Flask | mhero_district_form（DMS 数据中台）、m-hero-contacts | 飞书 HeroClaw | `MHERO_DMS_DATA_DIR` / `:9003` |
+| m-hero-groups | Python / Flask | mhero_district_form（DMS 数据中台）、m-hero-contacts、store-timeout-cleaner | — | `MHERO_DMS_DATA_DIR`、`store_groups.json` / `:9016` |
 | m-hero-contacts | Python / Flask | — | 飞书 HeroClaw（手机号解析 open_id） | `store_directory.json` / `:9015` |
 | m-hero-assistant-app | **已下线** | — | 原飞书 HeroClaw 应用消息 | — |
 | scrm-api | 文档仓（无服务） | — | 企微 SCRM 生产 OpenAPI | — |
@@ -33,11 +34,11 @@
 ### 事故车提醒
 
 ```text
-DMS 维修工单页
-  → crawl_maintenance_orders.py
-  → output/*.xlsx → import → rule_engine
+DMS 数据同步控制台（09:50 / 16:50 定时同步 accident_repair_orders）
+  → MHERO_DMS_DATA_DIR/accident_repair_orders.json（或 :9003/api/v1/*）
+  → dms_client → data/repair_orders/repair_orders_YYYY-MM-DD.json → rule_engine
   → 飞书卡片 / Excel 报表
-联系人：参与考核特约店清单（00:00）
+联系人：猛士联络人（00:00 同步 + 实时热读 store_directory.json）
   → 门店消息只发给售后负责人
   → 区域报表：该区督导 + 本系统全国收件人
   → 全国报表：全部督导 + 本系统全国收件人
@@ -46,8 +47,9 @@ DMS 维修工单页
 ### VIP 保养提醒
 
 ```text
-飞书多维表（00:00 同步 VIP + 提醒人 + 参与考核特约店清单）
-DMS 保养提醒任务（09:00 导出）
+飞书多维表（00:00 同步 VIP 客户）+ 猛士联络人（store_directory.json）
+DMS 数据同步控制台（08:30 同步 maintenance_reminders）
+  → MHERO_DMS_DATA_DIR/maintenance_reminders.json（或 :9003/api/v1/*）
   → VIN 匹配 → 飞书卡片（任务编码去重）
   → 已发出的卡片再抄送本系统全国收件人（无按钮，不写跟踪表）
 ```
