@@ -10,6 +10,7 @@ Hidden when auth is off, anonymous, or the caller is a service token / loopback 
 """
 from __future__ import annotations
 
+import re
 from html import escape
 
 from .ds import sprite_only
@@ -29,14 +30,17 @@ _CSS = """
   --ub-accent:var(--color-button-ghost-foreground,#1447e6);
   --ub-selection:var(--color-notification-information-background,#dbeafe);
   --ub-radius:var(--radius-2lg,10px);
-  position:fixed;top:max(5px,calc((var(--ant-header-height,46px) - 36px) / 2));right:14px;z-index:2147483000;color:var(--ub-text);
+  color:var(--ub-text);
   font:var(--type-body-medium,500 14px/20px system-ui,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif)
 }
+#mhero-userbar:not(.ub-docked){position:fixed;top:max(5px,calc((var(--ant-header-height,46px) - 36px) / 2));right:14px;z-index:2147483000}
+#mhero-userbar.ub-docked{position:relative;margin-left:auto;padding-left:8px;flex:none;z-index:40}
 #mhero-userbar .ai{width:1em;height:1em;fill:currentColor;display:block;flex:none}
 #mhero-userbar .hb{display:none}
 #mhero-userbar .mask{display:none}
 #mhero-userbar .who{display:none}
 #mhero-userbar .t{display:inline-flex;gap:8px;align-items:center;justify-content:center;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--ub-radius);padding:0 10px 0 12px;height:36px;line-height:1;box-shadow:var(--shadow-xs,0 1px 2px rgb(0 0 0 / .05));cursor:pointer;font:inherit;color:var(--ub-text);max-width:60vw;white-space:nowrap}
+#mhero-userbar.ub-docked .t{background:transparent;border-color:transparent;box-shadow:none}
 #mhero-userbar.open :is(.t,.hb){background:var(--ub-selection);color:var(--ub-accent)}
 #mhero-userbar :focus,#mhero-userbar :focus-visible{outline:0 none!important;outline-width:0!important;outline-offset:0!important}
 #mhero-userbar .t .ico{width:22px;height:22px;border-radius:50%;background:var(--ub-selection);color:var(--ub-accent);display:inline-flex;align-items:center;justify-content:center;flex:none}
@@ -46,20 +50,15 @@ _CSS = """
 #mhero-userbar .r.ra{background:var(--ub-selection);color:var(--ub-accent)}
 #mhero-userbar .t .c{color:var(--ub-muted);font-size:14px;transition:transform .2s cubic-bezier(.23,1,.32,1),color .15s ease}
 #mhero-userbar.open .t .c{transform:rotate(180deg);color:var(--ub-accent)}
-#mhero-userbar .dd{display:none;position:absolute;right:0;top:calc(100% + 6px);padding:6px;min-width:196px;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--radius-2xl,16px);box-shadow:var(--shadow-md,0 2px 6px rgb(0 0 0 / .10))}
+#mhero-userbar .dd{display:none;position:absolute;right:0;top:calc(100% + 6px);padding:6px;min-width:196px;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--radius-2xl,16px);box-shadow:var(--shadow-md,0 2px 6px rgb(0 0 0 / .10));z-index:45}
 #mhero-userbar:hover .dd,#mhero-userbar.open .dd,#mhero-userbar:focus-within .dd{display:block}
-#mhero-userbar .dd a{display:flex;align-items:center;gap:8px;padding:7px 12px;min-height:36px;line-height:1.35;border-radius:var(--ub-radius);color:var(--ub-text);text-decoration:none;white-space:nowrap}
+#mhero-userbar .dd a{display:flex;align-items:center;gap:8px;padding:7px 12px;height:auto;min-height:36px;box-sizing:border-box;line-height:1.35;border-radius:var(--ub-radius);color:var(--ub-text);text-decoration:none;white-space:nowrap}
 #mhero-userbar .dd a .ai{color:var(--ub-muted);font-size:14px}
 @media (hover:hover){
   #mhero-userbar :is(.t,.hb,.dd a):hover{background:var(--ub-hover);text-decoration:none}
 }
 #mhero-userbar .dd::before{content:"";position:absolute;left:0;right:0;top:-8px;height:8px}
 #mhero-userbar .dd hr{border:0;border-top:1px solid var(--ub-border);margin:4px 8px}
-body:has(> #mhero-userbar:not(.ub-docked))>.nav{padding-right:240px!important}
-@media (min-width:861px){
-  #mhero-userbar.ub-docked{position:relative;top:auto;right:auto;left:auto;margin-left:auto;padding-left:8px;flex:none;z-index:40}
-  #mhero-userbar.ub-docked .dd{z-index:45}
-}
 @media (min-width:861px) and (max-width:1180px){
   #mhero-userbar .t{gap:6px;padding:0 8px 0 10px}
   #mhero-userbar .t .n{max-width:96px}
@@ -71,13 +70,14 @@ body:has(> #mhero-userbar:not(.ub-docked))>.nav{padding-right:240px!important}
 #mhero-userbar.open .hb-ico::before{top:6px;box-shadow:none;transform:rotate(45deg)}
 #mhero-userbar.open .hb-ico::after{top:6px;transform:rotate(-45deg)}
 @media (max-width:860px){
-  body>.nav{padding-right:64px!important}
-  #mhero-userbar{top:calc(8px + env(safe-area-inset-top,0px));right:12px}
+  #mhero-userbar:not(.ub-docked){top:calc(8px + env(safe-area-inset-top,0px));right:12px}
+  #mhero-userbar.ub-docked{padding-left:0;order:999}
+  :is(.ant-header,.topbar,.nav):has(#mhero-userbar.open){z-index:calc(var(--ant-z-nav-drawer,1001) + 1)}
   #mhero-userbar .t{display:none}
   #mhero-userbar .hb{position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;min-height:40px;max-height:40px;padding:0;border:1px solid var(--ub-border);border-radius:var(--ub-radius);background:var(--ub-surface);color:var(--ub-text);cursor:pointer}
-  #mhero-userbar .mask{display:block;position:fixed;inset:0;background:var(--color-overlay,rgba(0,0,0,.45));z-index:1;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .3s ease,visibility 0s linear .3s}
+  #mhero-userbar .mask{display:block;position:fixed;inset:0;top:var(--ds-header-h,calc(56px + env(safe-area-inset-top,0px)));background:var(--color-overlay,rgba(0,0,0,.45));z-index:1000;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .3s ease,visibility 0s linear .3s}
   #mhero-userbar.open .mask{opacity:1;visibility:visible;pointer-events:auto;transition:opacity .3s ease,visibility 0s}
-  #mhero-userbar .dd,#mhero-userbar:hover .dd,#mhero-userbar:focus-within .dd{display:flex;flex-direction:column;position:fixed;top:calc(56px + env(safe-area-inset-top,0px));right:0;bottom:0;left:auto;width:min(300px,82vw);min-width:0;margin:0;padding:12px 8px 16px;border-radius:0;border:0;border-left:1px solid var(--ub-border);z-index:2;overflow:auto;transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .3s cubic-bezier(.23,1,.32,1),visibility 0s linear .3s}
+  #mhero-userbar .dd,#mhero-userbar:hover .dd,#mhero-userbar:focus-within .dd{display:flex;flex-direction:column;position:fixed;top:var(--ds-header-h,calc(56px + env(safe-area-inset-top,0px)));right:0;bottom:0;left:auto;width:min(300px,82vw);min-width:0;margin:0;padding:12px 8px 16px;border-radius:0;border:0;border-left:1px solid var(--ub-border);z-index:1001;overflow:auto;transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .3s cubic-bezier(.23,1,.32,1),visibility 0s linear .3s}
   #mhero-userbar.open .dd{transform:translateX(0);visibility:visible;pointer-events:auto;transition:transform .3s cubic-bezier(.23,1,.32,1),visibility 0s}
   #mhero-userbar .who{display:flex;align-items:center;gap:8px;padding:4px 12px 10px;font-weight:600}
   #mhero-userbar .who .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -92,11 +92,13 @@ body:has(> #mhero-userbar:not(.ub-docked))>.nav{padding-right:240px!important}
 _JS = """
 (function(){
   var b=document.getElementById('mhero-userbar'); if(!b) return;
-  var host=document.querySelector('body > .ant-header > .in, body > .topbar > .in, body > .nav > .in')||document.querySelector('body > .nav');
-  if(host&&!host.contains(b)){
-    var toggle=host.querySelector(':scope > .nav-toggle, :scope > .burger, :scope > [data-burger]');
-    if(toggle) host.insertBefore(b, toggle); else host.appendChild(b);
-    b.classList.add('ub-docked');
+  if(!b.classList.contains('ub-docked')){
+    var host=document.querySelector('body > .ant-header > .in, body > .topbar > .in, body > .nav > .in')||document.querySelector('body > .nav');
+    if(host&&!host.contains(b)){
+      var toggle=host.querySelector(':scope > .nav-toggle, :scope > .burger, :scope > [data-burger]');
+      if(toggle) host.insertBefore(b, toggle); else host.appendChild(b);
+      b.classList.add('ub-docked');
+    }
   }
   var t=b.querySelector('.t'), hb=b.querySelector('.hb'), mask=b.querySelector('.mask');
   var mq=window.matchMedia('(max-width:860px)');
@@ -134,7 +136,7 @@ def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: s
     who = (f'<div class="who"><span class="n">{name}</span>'
            f'<span class="r{" ra" if is_admin else ""}">{role}</span></div>')
     mini = sprite_only(_UB_ICONS)
-    return (f'{mini}<style>{_CSS}</style><div id="mhero-userbar" data-mhero-userbar="1">'
+    return (f'<style>{_CSS}</style><div id="mhero-userbar" data-mhero-userbar="1">{mini}'
             f'<button type="button" class="hb" aria-label="打开菜单" aria-expanded="false" aria-controls="mhero-userbar-drawer">'
             f'<span class="hb-ico" aria-hidden="true"></span></button>'
             f'<button type="button" class="t" aria-haspopup="true" aria-expanded="false">'
@@ -146,8 +148,77 @@ def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: s
             f'<div class="dd" id="mhero-userbar-drawer" role="menu">{who}{items}</div></div><script>{_JS}</script>')
 
 
+_SKIP_BLOCKS_RE = re.compile(r"<(script|style|noscript)\b[^>]*>.*?</\1>|<!--.*?-->", re.I | re.S)
+_HEADER_OPEN_RE = re.compile(
+    r"<(?P<tag>header|nav)\b[^>]*\bclass=(?P<q>[\"'])[^\"']*\b(?:ant-header|topbar|nav)\b[^\"']*(?P=q)[^>]*>",
+    re.I | re.S,
+)
+_IN_OPEN_RE = re.compile(r"<div\b[^>]*\bclass=(?P<q>[\"'])[^\"']*\bin\b[^\"']*(?P=q)[^>]*>", re.I | re.S)
+_TOGGLE_OPEN_RE = re.compile(
+    r"<button\b[^>]*(?:\bclass=(?P<q>[\"'])[^\"']*\b(?:nav-toggle|burger)\b[^\"']*(?P=q)|\bdata-burger\b)[^>]*>",
+    re.I | re.S,
+)
+_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.I | re.S)
+_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.I | re.S)
+_HEAD_CLOSE_RE = re.compile(r"</head>", re.I)
+_BODY_CLOSE_RE = re.compile(r"</body>", re.I)
+
+
+def _mask_non_markup(html: str) -> str:
+    return _SKIP_BLOCKS_RE.sub(lambda m: " " * len(m.group(0)), html)
+
+
+def _find_matching_close(masked: str, tag: str, open_end: int) -> int | None:
+    pat = re.compile(rf"<(/?){re.escape(tag)}\b[^>]*>", re.I | re.S)
+    depth = 1
+    for m in pat.finditer(masked, open_end):
+        if m.group(1):
+            depth -= 1
+            if depth == 0:
+                return m.start()
+        elif not m.group(0).rstrip().endswith("/>"):
+            depth += 1
+    return None
+
+
+def _find_header_slot(body: str) -> int | None:
+    """Locate the server-side insertion offset inside the page's topbar flex container."""
+    masked = _mask_non_markup(body)
+    hm = _HEADER_OPEN_RE.search(masked)
+    if not hm:
+        return None
+    h_end = _find_matching_close(masked, hm.group("tag"), hm.end())
+    if h_end is None:
+        return None
+    c_start, c_end = hm.end(), h_end
+    im = _IN_OPEN_RE.search(masked, c_start, c_end)
+    if im:
+        in_end = _find_matching_close(masked, "div", im.end())
+        if in_end is not None and in_end <= c_end:
+            c_start, c_end = im.end(), in_end
+    tm = _TOGGLE_OPEN_RE.search(masked, c_start, c_end)
+    return tm.start() if tm else c_end
+
+
 def inject(body: str, bar: str) -> str:
     if not bar or 'data-mhero-userbar' in body:
         return body
+    slot = _find_header_slot(body)
+    if slot is not None:
+        styles = "".join(m.group(0) for m in _STYLE_BLOCK_RE.finditer(bar))
+        scripts = "".join(m.group(0) for m in _SCRIPT_BLOCK_RE.finditer(bar))
+        el = _SCRIPT_BLOCK_RE.sub("", _STYLE_BLOCK_RE.sub("", bar))
+        if 'id="mhero-userbar"' in el and 'ub-docked' not in el:
+            el = el.replace('<div id="mhero-userbar"', '<div id="mhero-userbar" class="ub-docked"', 1)
+        out = body[:slot] + el + body[slot:]
+        if styles:
+            hm = _HEAD_CLOSE_RE.search(out)
+            out = (out[:hm.start()] + styles + out[hm.start():]) if hm else (styles + out)
+        if scripts:
+            bm = None
+            for m in _BODY_CLOSE_RE.finditer(out):
+                bm = m
+            out = (out[:bm.start()] + scripts + out[bm.start():]) if bm else (out + scripts)
+        return out
     i = body.lower().rfind("</body>")
     return body + bar if i < 0 else body[:i] + bar + body[i:]

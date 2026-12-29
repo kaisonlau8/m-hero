@@ -31,8 +31,13 @@ def test_boardui_collapse_arrow_and_standard_chevron_contract():
     # 危险按钮不自动追加尾随右箭头，按钮内链图标清零额外左外边距
     assert "isDangerBtn" in js
     assert ":is(.ant-btn, .btn) > .ds-link-icon { margin-left: 0;" in css
-    # 桌面顶栏品牌与标题禁止被导航挤压覆盖
+    # 桌面顶栏品牌与标题禁止被导航挤压覆盖，全量顶栏默认顶部冻结
     assert ".ant-header > .in > h1, .topbar > .in > h1, .nav > .in > h1, .nav > h1 { flex: none; }" in css
+    assert ".ant-header, .topbar, body > .nav {\n  position: sticky;\n  top: 0;" in css
+    # 全局复选框/单选框与文字垂直居中契约（不直接对 th/td 设 flex）
+    assert ".ds-check-inline," in css
+    assert "label:has(> input[type=\"checkbox\"])" in css
+    assert "th :is(.ds-check-inline, .ant-checkbox)" in css
 
 
 def test_mobile_drawer_breakpoint_and_motion():

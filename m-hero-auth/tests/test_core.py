@@ -261,8 +261,20 @@ def test_userbar_and_account_url(env, oidc):
     assert 'class="t"' in html and "accounts-link" not in html            # dropdown trigger; no admin link unless asked
     assert 'aria-label="打开菜单"' in html and 'id="mhero-userbar-drawer"' in html
     assert "max-width:860px" in html and "translateX(100%)" in html and "关闭菜单" in html
-    assert "#mhero-userbar.ub-docked" in html and "b.classList.add('ub-docked')" in html
+    assert "#mhero-userbar.ub-docked" in html and "#mhero-userbar.ub-docked .t{background:transparent;border-color:transparent;box-shadow:none}" in html
     assert "body>.nav{padding-right:220px!important}" not in html
+    # Server-side header injection: docks natively inside .ant-header>.in, .topbar>.in, or nav.nav (before .nav-toggle)
+    hdr_html = '<html><head><title>t</title></head><body><header class="ant-header"><div class="in"><a class="brand">B</a><nav class="mc-nav"><a>N</a></nav></div></header><main>m</main></body></html>'
+    out = inject(hdr_html, html)
+    assert '<div id="mhero-userbar" class="ub-docked"' in out
+    assert out.index('<style>') < out.index('</head>')
+    assert out.index('<div class="in">') < out.index('<div id="mhero-userbar" class="ub-docked"') < out.index('</div></header>')
+    assert out.index('<script>') > out.index('</main>')
+    nav_html = '<html><head></head><body><nav class="nav"><h1>T</h1><div class="nav-links"><a>A</a></div><button class="nav-toggle">M</button></nav></body></html>'
+    out2 = inject(nav_html, html)
+    assert out2.index('<div class="nav-links"><a>A</a></div>') < out2.index('<div id="mhero-userbar" class="ub-docked"') < out2.index('<button class="nav-toggle">')
+    # Idempotent: already has data-mhero-userbar -> untouched
+    assert inject(out, html) == out
     h2 = userbar_html(s, a.cfg, "on", "/admin/accounts", "/account")
     assert 'href="/account"' in h2 and (("accounts-link" in h2) == (s.role == "admin" and s.ga))
     assert userbar_html(s, a.cfg, "off") == "" and userbar_html(None, a.cfg, "on") == ""
