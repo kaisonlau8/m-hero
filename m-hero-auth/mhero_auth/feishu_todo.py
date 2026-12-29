@@ -284,6 +284,7 @@ class FeishuTodoClient:
         dry_run: bool = False,
         timeout: float = 15.0,
         base_url: str = DEFAULT_BASE_URL,
+        system: str = "",
     ) -> None:
         self.app_id = str(app_id or "").strip()
         self.app_secret = str(app_secret or "").strip()
@@ -291,6 +292,16 @@ class FeishuTodoClient:
         self.dry_run = bool(dry_run)
         self.timeout = float(timeout)
         self.base_url = str(base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.system = str(system or "").strip()
+
+    def _effective_system_id(self, system: str = "", origin_name: str = "") -> str:
+        from .heroclaw import current_heroclaw_context, normalize_system_id
+
+        ctx = current_heroclaw_context()
+        return normalize_system_id(
+            system or self.system or ctx.get("system_id") or ctx.get("system") or "",
+            origin_name,
+        )
 
     def _raw_http_json(
         self,
@@ -479,9 +490,9 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=True, action="dry_run")
         if self._use_heroclaw():
             try:
-                from .heroclaw import HeroClawClient, normalize_system_id
+                from .heroclaw import HeroClawClient
 
-                hc = HeroClawClient(normalize_system_id(system, origin_name))
+                hc = HeroClawClient(self._effective_system_id(system, origin_name))
                 resp = hc.dispatch_todo(
                     action="create",
                     summary=clean_summary,
@@ -581,9 +592,9 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=True, task_guid=guid, action="dry_run")
         if self._use_heroclaw():
             try:
-                from .heroclaw import HeroClawClient, normalize_system_id
+                from .heroclaw import HeroClawClient
 
-                hc = HeroClawClient(normalize_system_id(""))
+                hc = HeroClawClient(self._effective_system_id())
                 if completed_at is not None and str(completed_at) != "0":
                     resp = hc.dispatch_todo(action="complete", task_guid=guid)
                     return self._heroclaw_todo_result(resp, fallback_guid=guid, default_action="completed")
@@ -654,9 +665,9 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=True, task_guid=guid, action="dry_run")
         if self._use_heroclaw():
             try:
-                from .heroclaw import HeroClawClient, normalize_system_id
+                from .heroclaw import HeroClawClient
 
-                hc = HeroClawClient(normalize_system_id(""))
+                hc = HeroClawClient(self._effective_system_id())
                 resp = hc.dispatch_todo(action="complete", task_guid=guid)
                 return self._heroclaw_todo_result(resp, fallback_guid=guid, default_action="completed")
             except Exception as exc:  # noqa: BLE001
@@ -737,9 +748,9 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=True, task_guid=str(existing_task_guid or "").strip(), action="dry_run")
         if self._use_heroclaw():
             try:
-                from .heroclaw import HeroClawClient, normalize_system_id
+                from .heroclaw import HeroClawClient
 
-                hc = HeroClawClient(normalize_system_id(system, origin_name))
+                hc = HeroClawClient(self._effective_system_id(system, origin_name))
                 resp = hc.dispatch_todo(
                     action="upsert",
                     existing_task_guid=str(existing_task_guid or "").strip(),
@@ -887,6 +898,7 @@ def from_env(
     dry_run: bool = False,
     timeout: float = 15.0,
     base_url: str = DEFAULT_BASE_URL,
+    system: str = "",
 ) -> FeishuTodoClient | None:
     """从环境变量构造 ``FeishuTodoClient``；若未配置凭据则返回 ``None``。
 
@@ -895,6 +907,12 @@ def from_env(
     2. ``APP_ID`` / ``APP_SECRET``
     3. ``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET``
     """
+    inferred_system = system
+    if not inferred_system and prefix:
+        p_low = prefix.strip("_").lower()
+        if p_low in ("contacts", "vip", "nss", "accident", "district", "cleaner", "report", "groups"):
+            inferred_system = p_low
+
     candidates: list[tuple[str, str]] = []
     if prefix:
         candidates.append((f"{prefix}APP_ID", f"{prefix}APP_SECRET"))
@@ -916,6 +934,7 @@ def from_env(
                 dry_run=dry_run,
                 timeout=timeout,
                 base_url=base_url,
+                system=inferred_system,
             )
     if base_url == DEFAULT_BASE_URL:
         from .heroclaw import is_heroclaw_enabled
@@ -928,5 +947,6 @@ def from_env(
                 dry_run=dry_run,
                 timeout=timeout,
                 base_url=base_url,
+                system=inferred_system,
             )
     return None

@@ -19,6 +19,7 @@ from mhero_auth.heroclaw import (
     HeroClawClient,
     NotifyConfigStore,
     dispatch_rule_to_recipients,
+    heroclaw_context,
     normalize_system_id,
     render_template_text,
 )
@@ -279,8 +280,247 @@ def test_dispatch_rule_to_recipients_respects_delivery_mode(tmp_path: Path, monk
     assert res["targets"] == 2  # 张督导 + 额外指定陈主管
     assert res["notify_sent"] == 0
     assert res["todo_sent"] == 2
-    assert calls[0][0].endswith("/api/v1/systems/groups/rules")
+    assert calls[0][0].endswith("/api/v1/configs/groups")
     send_calls = [body for url, body in calls if url.endswith("/api/v1/notify/send")]
     assert len(send_calls) == 2
     assert all(c["channel"] == "todo" for c in send_calls)
     assert send_calls[0]["todo"]["summary"] == "认领 3 个客户群"
+
+
+def test_heroclaw_context_propagates_metadata_to_client_and_todo_complete(monkeypatch):
+    calls: list[tuple[str, dict]] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 20.0):
+        body = json.loads(req.data.decode("utf-8"))
+        calls.append((req.full_url, body))
+        if req.full_url.endswith("/api/v1/notify/todo/complete"):
+            return _FakeResp({"ok": True, "todo_ok": True, "todo_result": {"ok": True, "task_guid": body["task_guid"], "action": "completed"}})
+        return _FakeResp({"ok": True, "notify_ok": True, "message_id": "om_ctx_1"})
+
+    monkeypatch.setenv("MHERO_HEROCLAW_URL", "http://127.0.0.1:9017")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    hc = HeroClawClient("nss")
+    todo_cli = FeishuTodoClient("cli_x", "sec_x", system="contacts")
+    with heroclaw_context(
+        system_id="nss",
+        rule_id="nss_90d_reminder",
+        scene="90天调研回访",
+        recipient_name="李经理",
+        recipient_role="store",
+        region="华中区",
+        store_code="MSCHUB002",
+        store_name="武汉光谷店",
+        biz_key="VIN-CTX-01",
+    ):
+        hc.send_text("ou_mgr_1", "回访提醒正文")
+        # 显式构造指定 system="contacts" 的客户端，应归属 contacts 并继承上下文单号
+        todo_cli.complete_todo("guid-ctx-99")
+
+    assert calls[0][1]["rule_id"] == "nss_90d_reminder"
+    assert calls[0][1]["scene"] == "90天调研回访"
+    assert calls[0][1]["recipient_name"] == "李经理"
+    assert calls[0][1]["store_name"] == "武汉光谷店"
+    assert calls[0][1]["biz_key"] == "VIN-CTX-01"
+
+    assert calls[1][0].endswith("/api/v1/notify/todo/complete")
+    assert calls[1][1]["system_id"] == "contacts"
+    assert calls[1][1]["biz_key"] == "VIN-CTX-01"
+
+
+def test_nginx_subfilter_immunity_and_test_rule_due_and_error(tmp_path: Path, monkeypatch):
+    def _simulate_nginx_subfilter(raw_body: str, prefix: str = "/vip") -> str:
+        out = raw_body
+        for pat, rep in (
+            ('href="/', f'href="{prefix}/'),
+            ('src="/', f'src="{prefix}/'),
+            ('"/api/', f'"{prefix}/api/'),
+            ("'/api/", f"'{prefix}/api/"),
+            ('"/static/', f'"{prefix}/static/'),
+        ):
+            out = out.replace(pat, rep)
+        return out
+
+    app = Flask(__name__)
+    store = NotifyConfigStore("vip", tmp_path / "vip_subfilter.json")
+    register_flask_notify_routes(
+        app,
+        store,
+        render_page=lambda panel: f"<html><body>{panel}</body></html>",
+        can_edit_fn=lambda: True,
+        actor_fn=lambda: "admin",
+    )
+    c = app.test_client()
+
+    tricky_body = '请查阅 href="/orders/1" 或调用 "/api/orders" 与 \'/api/v2\' </script>'
+    r_save = c.post(
+        "/api/notifications/rules",
+        json={
+            "name": "网关防篡改测试规则",
+            "trigger_type": "vip_task_matched",
+            "delivery_mode": "both",
+            "todo_due_time": "16:30",
+            "recipient_roles": ["store"],
+            "title_template": "标题 /api/check",
+            "body_template": tricky_body,
+            "todo_summary_template": "待办 /api/todo",
+        },
+    )
+    assert r_save.status_code == 200
+    raw_save_json = _simulate_nginx_subfilter(r_save.get_data(as_text=True), "/vip")
+    parsed_save = json.loads(raw_save_json)
+    assert parsed_save["rule"]["body_template"] == tricky_body
+    rule_id = parsed_save["rule"]["id"]
+
+    # HTML 内嵌 boot_json 与 GET /api/notifications/config 经 Nginx sub_filter 后模板文字零篡改，且近7日人数不重复累加
+    calls: list[dict] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 20.0):
+        if "/api/v1/logs" in req.full_url:
+            return _FakeResp({"ok": True, "logs": [], "summary": {"people_7d": 1, "notify_people_7d": 1, "todo_people_7d": 1}})
+        body = json.loads(req.data.decode("utf-8")) if req.data else {}
+        calls.append(body)
+        if body.get("phone") == "19999999999":
+            return _FakeResp({"ok": False, "error": "手机号 199****9999 未匹配到企业飞书账号"})
+        return _FakeResp({"ok": True, "notify_ok": True, "todo_ok": True})
+
+    monkeypatch.setenv("MHERO_HEROCLAW_URL", "http://127.0.0.1:9017")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    html_after_nginx = _simulate_nginx_subfilter(c.get("/notifications").get_data(as_text=True), "/vip")
+    m_boot = re.search(r'<script id="hc-boot-data" type="application/json">(.*?)</script>', html_after_nginx, re.S)
+    assert m_boot is not None
+    boot_obj = json.loads(m_boot.group(1))
+    matched_rule = next(r for r in boot_obj["rules"] if r["id"] == rule_id)
+    assert matched_rule["body_template"] == tricky_body
+    assert boot_obj["kpis"]["recent_people"] == 1
+    assert 'id="hc-kpi-7d-total">1<' in html_after_nginx
+
+    # 真实测试发送：传递 todo_due_time 且下游失败时返回 502 与具体错误说明
+    r_fail = c.post("/api/notifications/test", json={"rule_id": rule_id, "dry_run": False, "test_phone": "19999999999"})
+    assert r_fail.status_code == 502
+    fail_json = r_fail.get_json()
+    assert fail_json["ok"] is False
+    assert "未匹配到企业飞书账号" in fail_json["error"]
+    assert calls[-1]["todo"]["due_at"].endswith(" 16:30:00")
+
+
+def test_notify_ui_validation_safe_test_rbac_confirm_and_audit(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("MHERO_HEROCLAW_URL", raising=False)
+    app = Flask(__name__)
+    store = NotifyConfigStore("accident", tmp_path / "accident_rules.json")
+    editable = {"ok": True}
+
+    register_flask_notify_routes(
+        app,
+        store,
+        render_page=lambda panel: f"<html><body>{panel}</body></html>",
+        can_edit_fn=lambda: editable["ok"],
+        actor_fn=lambda: "张超管",
+        default_test_phone_fn=lambda: "13800138001",
+    )
+    c = app.test_client()
+
+    # 1) 模板校验：空模板、未闭合花括号、未知变量、非法时刻、非法自定义手机号全部 400 阻断
+    bad_cases = [
+        {"name": "空标题", "delivery_mode": "notify", "title_template": "", "body_template": "正文"},
+        {"name": "未闭合花括号", "delivery_mode": "notify", "title_template": "标题", "body_template": "门店：{门店名称"},
+        {"name": "空占位符", "delivery_mode": "notify", "title_template": "标题", "body_template": "门店：{}"},
+        {"name": "未知变量", "delivery_mode": "notify", "title_template": "标题", "body_template": "未知：{不存在变量}"},
+        {"name": "非法时刻", "delivery_mode": "todo", "todo_summary_template": "待办：{门店名称}", "todo_due_time": "25:99"},
+        {
+            "name": "非法手机号",
+            "delivery_mode": "notify",
+            "title_template": "标题",
+            "body_template": "门店：{门店名称}",
+            "custom_recipients": "张三:12345",
+        },
+    ]
+    for bad in bad_cases:
+        r_bad = c.post("/api/notifications/rules", json=bad)
+        assert r_bad.status_code == 400, f"expected 400 for {bad}"
+        assert r_bad.get_json()["ok"] is False
+
+    # 2) 合法规则保存成功并记录操作留痕（audit）
+    r_ok = c.post(
+        "/api/notifications/rules",
+        json={
+            "name": "15天重点超期督办",
+            "delivery_mode": "both",
+            "trigger_type": "overdue_days",
+            "trigger_params": {"threshold": 15},
+            "recipient_roles": ["store", "supervisor"],
+            "title_template": "重点超期：{门店名称}",
+            "body_template": "车架号 {车架号} 已进店 {在店天数} 天",
+            "todo_summary_template": "督办：{门店名称} {车架号后8位}",
+            "todo_due_time": "17:30",
+        },
+    )
+    assert r_ok.status_code == 200
+    saved = r_ok.get_json()
+    assert saved["ok"] is True
+    assert len(saved["audit"]) >= 1
+    assert saved["audit"][0]["actor"] == "张超管"
+    assert "15天重点超期督办" in saved["audit"][0]["summary"]
+    rid = saved["rule"]["id"]
+
+    # 3) 安全测试发送：未显式 dry_run=True 且未填有效 11 位测试手机号必须 400 阻断，防误群发
+    r_no_phone = c.post("/api/notifications/test", json={"rule_id": rid})
+    assert r_no_phone.status_code == 400
+    assert "手机号" in r_no_phone.get_json()["error"]
+    r_bad_phone = c.post("/api/notifications/test", json={"rule_id": rid, "dry_run": False, "test_phone": "123"})
+    assert r_bad_phone.status_code == 400
+
+    # 4) 二次确认弹窗与规则变更操作记录组件渲染在页面中，且测试手机号默认带入本人手机号
+    page_admin = c.get("/notifications").get_data(as_text=True)
+    assert 'id="hc-confirm-modal"' in page_admin
+    assert 'id="hc-audit-logs-box"' in page_admin
+    assert "安全提示：测试发送仅投递至下方指定的单个测试手机号" in page_admin
+    assert "13800138001" in page_admin
+
+    # 5) 只读用户：页面显示只读标签且保留预览弹窗，后端全部写接口返回 403
+    editable["ok"] = False
+    page_ro = c.get("/notifications").get_data(as_text=True)
+    assert "只读浏览" in page_ro
+    assert 'id="hc-preview-modal"' in page_ro
+    assert 'id="hc-btn-new"' not in page_ro
+    assert c.post("/api/notifications/rules", json={"name": "越权"}).status_code == 403
+    assert c.post(f"/api/notifications/rules/{rid}/toggle", json={"enabled": False}).status_code == 403
+    assert c.post(f"/api/notifications/rules/{rid}/delete").status_code == 403
+    assert c.post("/api/notifications/test", json={"rule_id": rid, "dry_run": True}).status_code == 403
+
+    # 6) 启停与删除均写入 audit 记录
+    editable["ok"] = True
+    r_tog = c.post(f"/api/notifications/rules/{rid}/toggle", json={"enabled": False})
+    assert r_tog.status_code == 200 and r_tog.get_json()["audit"][0]["action"] == "disable"
+    r_del = c.post(f"/api/notifications/rules/{rid}/delete")
+    assert r_del.status_code == 200 and r_del.get_json()["audit"][0]["action"] == "delete"
+
+
+def test_heroclaw_client_central_config_and_audit_sync(monkeypatch):
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 20.0):
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        calls.append((req.get_method(), req.full_url, body))
+        if req.get_method() == "GET" and "/api/v1/configs/nss" in req.full_url:
+            return _FakeResp({"ok": True, "system_id": "nss", "rules": [{"id": "r1", "enabled": True}]})
+        if req.get_method() == "GET" and "/api/v1/audit" in req.full_url:
+            return _FakeResp({"ok": True, "audit": [{"actor": "admin", "summary": "修改规则"}]})
+        return _FakeResp({"ok": True})
+
+    monkeypatch.setenv("MHERO_HEROCLAW_URL", "http://127.0.0.1:9017")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    hc = HeroClawClient("nss")
+    assert hc.sync_config(
+        [{"id": "nss_r1", "name": "90天问卷回访", "enabled": True, "delivery_mode": "both"}],
+        actor="张超管",
+        change_summary="更新 90 天回访模板",
+    ) is True
+    cfg = hc.fetch_config()
+    assert cfg["ok"] is True and cfg["system_id"] == "nss"
+    aud = hc.fetch_rule_audit(limit=10)
+    assert len(aud) == 1 and aud[0]["actor"] == "admin"
+    assert calls[0][0] == "PUT" and calls[0][1].endswith("/api/v1/configs/nss")
+    assert calls[0][2]["actor"] == "张超管" and calls[0][2]["change_summary"] == "更新 90 天回访模板"

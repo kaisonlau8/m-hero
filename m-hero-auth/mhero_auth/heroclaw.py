@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import copy
 import fcntl
 import json
@@ -53,6 +54,31 @@ ROLE_LABELS = {
 _PLACEHOLDER_RE = re.compile(r"\{([^{}\r\n]+)\}")
 _STORE_LOCKS: dict[str, threading.Lock] = {}
 _STORE_LOCKS_GUARD = threading.Lock()
+_HEROCLAW_CTX = threading.local()
+
+
+@contextmanager
+def heroclaw_context(**meta: Any):
+    """线程局部上下文：供底层 feishu_client / FeishuTodoClient 自动继承业务系统、规则、门店与单号元数据。"""
+    prev = dict(getattr(_HEROCLAW_CTX, "meta", None) or {})
+    merged = dict(prev)
+    for k, v in meta.items():
+        if v is not None and v != "":
+            merged[k] = v
+    _HEROCLAW_CTX.meta = merged
+    try:
+        yield merged
+    finally:
+        _HEROCLAW_CTX.meta = prev
+
+
+def current_heroclaw_context() -> dict[str, Any]:
+    return dict(getattr(_HEROCLAW_CTX, "meta", None) or {})
+
+
+def safe_json_for_subfilter(data: Any) -> str:
+    """序列化为标准 RFC 8259 JSON 并转义正斜杠 `\\/`，彻底避免网关 Nginx `sub_filter` 误改用户通知模板文本。"""
+    return json.dumps(data, ensure_ascii=False).replace("/", "\\/")
 
 
 def beijing_now_str() -> str:
@@ -1067,6 +1093,188 @@ def sample_context_for_system(system_id: str) -> dict[str, str]:
     return ctx
 
 
+def allowed_variables_for_system(system_id: str, extra_variables: Sequence[str] = ()) -> tuple[set[str], list[str]]:
+    """返回某业务系统允许使用的模板占位符集合（含英文别名）及中文展示列表。"""
+    sid = normalize_system_id(system_id)
+    spec = SYSTEM_CATALOG.get(sid)
+    allowed: set[str] = {"操作人", "actor"}
+    display_keys: list[str] = []
+    if spec:
+        for var in spec.get("variables") or []:
+            key = str(var.get("key") or "").strip()
+            if key:
+                allowed.add(key)
+                if key not in display_keys:
+                    display_keys.append(key)
+            for alias in var.get("aliases") or []:
+                a = str(alias).strip()
+                if a:
+                    allowed.add(a)
+    for ev in extra_variables or ():
+        s = str(ev or "").strip()
+        if s:
+            allowed.add(s)
+            if s not in display_keys:
+                display_keys.append(s)
+    return allowed, display_keys
+
+
+def validate_template_placeholders(
+    text: str,
+    *,
+    system_id: str = "",
+    field_label: str = "模板",
+    extra_variables: Sequence[str] = (),
+) -> list[str]:
+    """校验通知/待办模板中的 `{变量}` 占位符语法与变量名合法性，返回错误列表。"""
+    s = str(text or "")
+    if not s:
+        return []
+    errors: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    tokens: list[str] = []
+    for ch in s:
+        if ch == "{":
+            if depth > 0:
+                errors.append(f"{field_label}存在嵌套或未闭合的花括号，请检查 {{变量名}} 格式")
+                break
+            depth = 1
+            buf = []
+        elif ch == "}":
+            if depth == 0:
+                errors.append(f"{field_label}存在多余的右花括号 '}}'，请检查 {{变量名}} 格式")
+                break
+            depth = 0
+            tok = "".join(buf).strip()
+            if not tok or "\n" in tok or "\r" in tok:
+                errors.append(f"{field_label}存在空占位符或跨行占位符，请使用完整的 {{变量名}}")
+                break
+            tokens.append(tok)
+        elif depth > 0:
+            buf.append(ch)
+    if depth > 0 and not errors:
+        errors.append(f"{field_label}存在未闭合的左花括号 '{{'，请检查 {{变量名}} 格式")
+    if errors:
+        return errors
+
+    sid = normalize_system_id(system_id) if system_id else ""
+    if sid and sid in SYSTEM_CATALOG and tokens:
+        allowed, display_keys = allowed_variables_for_system(sid, extra_variables=extra_variables)
+        unknown: list[str] = []
+        for tok in tokens:
+            if tok not in allowed and tok not in unknown:
+                unknown.append(tok)
+        if unknown:
+            bad = "、".join(f"{{{u}}}" for u in unknown[:5])
+            hint = "、".join(f"{{{k}}}" for k in display_keys[:10])
+            errors.append(f"{field_label}包含未识别的变量 {bad}（可用变量：{hint}）")
+    return errors
+
+
+def validate_custom_recipients_input(raw: Any) -> list[str]:
+    """校验额外指定接收人手机号格式，避免错误手机号被静默忽略。"""
+    if raw is None or raw == "" or raw == []:
+        return []
+    entries: list[str] = []
+    if isinstance(raw, str):
+        for part in re.split(r"[,，;\n]+", raw):
+            p = part.strip()
+            if not p:
+                continue
+            if ":" in p or "：" in p:
+                sep = ":" if ":" in p else "："
+                _, ph = p.split(sep, 1)
+                entries.append(ph.strip())
+            else:
+                entries.append(p)
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                entries.append(item.strip())
+            elif isinstance(item, dict):
+                ph = str(item.get("phone") or item.get("mobile") or "").strip()
+                if ph:
+                    entries.append(ph)
+    else:
+        return ["额外指定接收人格式无效"]
+
+    bad: list[str] = []
+    for ph in entries:
+        d = normalize_mobile(ph)
+        if not re.fullmatch(r"1[3-9]\d{9}", d):
+            bad.append(ph[:20])
+    if bad:
+        return [f"额外指定接收人手机号格式有误（需 11 位手机号）：{'、'.join(bad[:3])}"]
+    return []
+
+
+def validate_notify_rule_payload(
+    payload: dict[str, Any],
+    *,
+    system_id: str,
+    extra_variables: Sequence[str] = (),
+) -> list[str]:
+    """保存通知规则前的完整业务校验（名称、模板非空、占位符语法与变量、待办时刻、自定义手机号）。"""
+    if not isinstance(payload, dict):
+        return ["提交的数据格式无效"]
+    errors: list[str] = []
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        errors.append("请填写规则名称")
+
+    mode = str(payload.get("delivery_mode") or "notify").strip().lower()
+    if mode not in DELIVERY_MODES:
+        errors.append("发送方式无效，请选择仅发飞书通知、仅发飞书待办或同时发送")
+        mode = "notify"
+
+    if mode in ("notify", "both"):
+        title_tpl = str(payload.get("title_template") or "").strip()
+        body_tpl = str(payload.get("body_template") or "").strip()
+        if not title_tpl:
+            errors.append("请填写通知标题模板")
+        else:
+            errors.extend(
+                validate_template_placeholders(
+                    title_tpl,
+                    system_id=system_id,
+                    field_label="通知标题模板",
+                    extra_variables=extra_variables,
+                )
+            )
+        if not body_tpl:
+            errors.append("请填写通知正文模板")
+        else:
+            errors.extend(
+                validate_template_placeholders(
+                    body_tpl,
+                    system_id=system_id,
+                    field_label="通知正文模板",
+                    extra_variables=extra_variables,
+                )
+            )
+
+    if mode in ("todo", "both"):
+        todo_tpl = str(payload.get("todo_summary_template") or "").strip()
+        if not todo_tpl:
+            errors.append("请填写飞书待办标题模板")
+        else:
+            errors.extend(
+                validate_template_placeholders(
+                    todo_tpl,
+                    system_id=system_id,
+                    field_label="飞书待办标题模板",
+                    extra_variables=extra_variables,
+                )
+            )
+        raw_due = str(payload.get("todo_due_time") or "18:00").strip()
+        if raw_due and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", raw_due):
+            errors.append("待办截止时刻格式须为 HH:MM（例如 18:00）")
+
+    errors.extend(validate_custom_recipients_input(payload.get("custom_recipients")))
+    return errors
+
+
 def normalize_custom_recipients(raw: Any) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1293,16 +1501,91 @@ class NotifyConfigStore:
                     store_todo = True
         return {"todo_for_supervisor": sup_todo, "todo_for_store": store_todo}
 
-    def _write_all(self, rules: list[dict[str, Any]], *, actor: str = "管理员") -> list[dict[str, Any]]:
+    def _read_raw_doc(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {"rules": raw}
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to read notify rules from %s; falling back to defaults", self.path)
+            return {}
+
+    def list_audit(self, limit: int = 30) -> list[dict[str, Any]]:
+        raw = self._read_raw_doc()
+        items = raw.get("audit")
+        if not isinstance(items, list):
+            return []
+        clean = [x for x in items if isinstance(x, dict)]
+        return clean[: max(1, int(limit))]
+
+    @staticmethod
+    def _describe_rule_diff(old: dict[str, Any] | None, new: dict[str, Any]) -> str:
+        if old is None:
+            mlbl = DELIVERY_MODE_LABELS.get(new.get("delivery_mode", ""), new.get("delivery_mode", ""))
+            return f"新建规则「{new['name']}」（{mlbl}）"
+        parts: list[str] = []
+        if old.get("name") != new.get("name"):
+            parts.append(f"更名为「{new['name']}」")
+        if bool(old.get("enabled")) != bool(new.get("enabled")):
+            parts.append("启用规则" if new.get("enabled") else "停用规则")
+        if old.get("delivery_mode") != new.get("delivery_mode"):
+            o_m = DELIVERY_MODE_LABELS.get(str(old.get("delivery_mode") or ""), str(old.get("delivery_mode") or ""))
+            n_m = DELIVERY_MODE_LABELS.get(str(new.get("delivery_mode") or ""), str(new.get("delivery_mode") or ""))
+            parts.append(f"发送方式 {o_m} → {n_m}")
+        if old.get("trigger_type") != new.get("trigger_type") or old.get("trigger_params") != new.get("trigger_params"):
+            parts.append("调整触发条件")
+        if old.get("recipient_roles") != new.get("recipient_roles") or old.get("custom_recipients") != new.get("custom_recipients") or old.get("group_target") != new.get("group_target"):
+            parts.append("调整接收对象")
+        if (
+            old.get("title_template") != new.get("title_template")
+            or old.get("body_template") != new.get("body_template")
+            or old.get("msg_format") != new.get("msg_format")
+        ):
+            parts.append("更新通知模板")
+        if old.get("todo_summary_template") != new.get("todo_summary_template") or old.get("todo_due_time") != new.get("todo_due_time"):
+            parts.append("更新待办模板")
+        detail = "；".join(parts) if parts else "保存配置"
+        return f"修改规则「{new['name']}」：{detail}"
+
+    def _write_all(
+        self,
+        rules: list[dict[str, Any]],
+        *,
+        actor: str = "管理员",
+        audit_entry: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_file = self.path.parent / f".{self.path.name}.lock"
+        now_ts = beijing_now_str()
         with _lock_for_path(self.path), open(lock_file, "a", encoding="utf-8") as lkf:
             fcntl.flock(lkf, fcntl.LOCK_EX)
+            existing_audit: list[dict[str, Any]] = []
+            if self.path.exists():
+                try:
+                    prev = json.loads(self.path.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict) and isinstance(prev.get("audit"), list):
+                        existing_audit = [x for x in prev["audit"] if isinstance(x, dict)]
+                except Exception:  # noqa: BLE001
+                    existing_audit = []
+            if audit_entry is not None:
+                entry = {
+                    "ts": str(audit_entry.get("ts") or now_ts),
+                    "actor": str(audit_entry.get("actor") or actor or "管理员"),
+                    "action": str(audit_entry.get("action") or "update"),
+                    "rule_id": str(audit_entry.get("rule_id") or ""),
+                    "rule_name": str(audit_entry.get("rule_name") or ""),
+                    "summary": str(audit_entry.get("summary") or "")[:300],
+                }
+                existing_audit = [entry, *existing_audit][:100]
+            else:
+                entry = None
             payload = {
                 "system_id": self.system_id,
-                "updated_at": beijing_now_str(),
+                "updated_at": now_ts,
                 "updated_by": actor,
                 "rules": rules,
+                "audit": existing_audit,
             }
             fd, tmp_name = tempfile.mkstemp(prefix=".hc-rules-", suffix=".tmp", dir=str(self.path.parent))
             try:
@@ -1322,7 +1605,13 @@ class NotifyConfigStore:
             except Exception:  # noqa: BLE001
                 logger.exception("on_change hook failed for %s", self.system_id)
         try:
-            HeroClawClient(self.system_id).sync_rules(rules, manage_path=self.spec().get("manage_path", "/notifications"))
+            HeroClawClient(self.system_id).sync_config(
+                rules,
+                manage_path=self.spec().get("manage_path", "/notifications"),
+                actor=actor,
+                change_summary=(entry or {}).get("summary", ""),
+                audit_entry=entry,
+            )
         except Exception:  # noqa: BLE001
             pass
         return rules
@@ -1341,16 +1630,26 @@ class NotifyConfigStore:
             norm["is_builtin"] = True
 
         replaced = False
+        old_item: dict[str, Any] | None = None
         out: list[dict[str, Any]] = []
         for item in current:
             if item["id"] == norm["id"]:
+                old_item = item
                 out.append(norm)
                 replaced = True
             else:
                 out.append(item)
         if not replaced:
             out.append(norm)
-        self._write_all(out, actor=actor)
+        audit_entry = {
+            "ts": norm["updated_at"],
+            "actor": norm["updated_by"],
+            "action": "update" if replaced else "create",
+            "rule_id": norm["id"],
+            "rule_name": norm["name"],
+            "summary": self._describe_rule_diff(old_item, norm),
+        }
+        self._write_all(out, actor=norm["updated_by"], audit_entry=audit_entry)
         return norm
 
     def set_enabled(self, rule_id: str, enabled: bool, *, actor: str = "管理员") -> dict[str, Any] | None:
@@ -1365,7 +1664,15 @@ class NotifyConfigStore:
                 break
         if target is None:
             return None
-        self._write_all(current, actor=actor)
+        audit_entry = {
+            "ts": target["updated_at"],
+            "actor": target["updated_by"],
+            "action": "enable" if target["enabled"] else "disable",
+            "rule_id": target["id"],
+            "rule_name": target["name"],
+            "summary": f"{'启用' if target['enabled'] else '停用'}规则「{target['name']}」",
+        }
+        self._write_all(current, actor=target["updated_by"], audit_entry=audit_entry)
         return target
 
     def delete_or_reset_rule(self, rule_id: str, *, actor: str = "管理员") -> tuple[bool, str]:
@@ -1378,31 +1685,67 @@ class NotifyConfigStore:
             reset_item["updated_at"] = beijing_now_str()
             reset_item["updated_by"] = actor or "管理员"
             out = [reset_item if r["id"] == rid else r for r in current]
-            self._write_all(out, actor=actor)
+            audit_entry = {
+                "ts": reset_item["updated_at"],
+                "actor": reset_item["updated_by"],
+                "action": "reset",
+                "rule_id": rid,
+                "rule_name": reset_item["name"],
+                "summary": f"恢复内置规则「{reset_item['name']}」为默认配置",
+            }
+            self._write_all(out, actor=reset_item["updated_by"], audit_entry=audit_entry)
             return True, "reset"
+        removed = next((r for r in current if r["id"] == rid), None)
         filtered = [r for r in current if r["id"] != rid]
-        if len(filtered) == len(current):
+        if removed is None or len(filtered) == len(current):
             return False, "not_found"
-        self._write_all(filtered, actor=actor)
+        audit_entry = {
+            "ts": beijing_now_str(),
+            "actor": actor or "管理员",
+            "action": "delete",
+            "rule_id": rid,
+            "rule_name": removed.get("name") or rid,
+            "summary": f"删除自定义规则「{removed.get('name') or rid}」",
+        }
+        self._write_all(filtered, actor=actor or "管理员", audit_entry=audit_entry)
         return True, "deleted"
 
     def sync_from_todo_flags(self, todo_for_supervisor: bool, todo_for_store: bool, *, actor: str = "管理员") -> None:
-        """兼容旧待办开关表单：同步更新首条内置规则的发送方式。"""
+        """兼容旧待办开关表单：同步更新首条内置规则的发送方式与接收对象角色，避免双入口冲突。"""
         current = self.list_rules()
         if not current:
             return
         first = current[0]
+        roles = [r for r in (first.get("recipient_roles") or []) if r not in ("supervisor", "store")]
+        if todo_for_supervisor:
+            roles.append("supervisor")
+        if todo_for_store:
+            roles.append("store")
         if todo_for_supervisor or todo_for_store:
             if first["delivery_mode"] == "notify":
                 first["delivery_mode"] = "both"
+            first["recipient_roles"] = roles
         else:
             if first["delivery_mode"] == "both":
                 first["delivery_mode"] = "notify"
             elif first["delivery_mode"] == "todo":
                 first["enabled"] = False
+            if not first.get("recipient_roles"):
+                first["recipient_roles"] = ["supervisor"]
         first["updated_at"] = beijing_now_str()
-        first["updated_by"] = actor
-        self._write_all(current, actor=actor)
+        first["updated_by"] = actor or "管理员"
+        audit_entry = {
+            "ts": first["updated_at"],
+            "actor": first["updated_by"],
+            "action": "update",
+            "rule_id": first["id"],
+            "rule_name": first["name"],
+            "summary": (
+                f"同步待办开关（督导：{'开' if todo_for_supervisor else '关'}，"
+                f"门店：{'开' if todo_for_store else '关'}）"
+            ),
+        }
+        self._write_all(current, actor=first["updated_by"], audit_entry=audit_entry)
 
 
 # --------------------------------------------------------------------------- 统一 HeroClaw HTTP 客户端
@@ -1510,23 +1853,32 @@ class HeroClawClient:
         event_uid: str = "",
     ) -> dict[str, Any]:
         """调用 HeroClaw 统一发送接口 `/api/v1/notify/send`。"""
+        ctx = current_heroclaw_context()
+        eff_scene = str(scene or ctx.get("scene") or "").strip()
+        eff_rule_id = str(rule_id or ctx.get("rule_id") or "").strip()
+        eff_recip_name = str(recipient_name or ctx.get("recipient_name") or "").strip()
+        eff_recip_role = str(recipient_role or ctx.get("recipient_role") or "").strip()
+        eff_region = str(region or ctx.get("region") or "").strip()
+        eff_store_code = str(store_code or ctx.get("store_code") or "").strip()
+        eff_store_name = str(store_name or ctx.get("store_name") or "").strip()
+        eff_biz_key = str(biz_key or ctx.get("biz_key") or "").strip()
         payload: dict[str, Any] = {
             "system_id": self.system_id,
             "system_name": self.system_name,
             "channel": channel,
             "sub_type": sub_type,
-            "scene": scene,
-            "rule_id": rule_id,
+            "scene": eff_scene,
+            "rule_id": eff_rule_id,
             "open_id": str(open_id or "").strip(),
             "phone": normalize_mobile(phone),
             "chat_id": str(chat_id or "").strip(),
             "webhook_url": str(webhook_url or "").strip(),
-            "recipient_name": str(recipient_name or "").strip(),
-            "recipient_role": str(recipient_role or "").strip(),
-            "region": str(region or "").strip(),
-            "store_code": str(store_code or "").strip(),
-            "store_name": str(store_name or "").strip(),
-            "biz_key": str(biz_key or "").strip(),
+            "recipient_name": eff_recip_name,
+            "recipient_role": eff_recip_role,
+            "region": eff_region,
+            "store_code": eff_store_code,
+            "store_name": eff_store_name,
+            "biz_key": eff_biz_key,
             "title": str(title or "").strip(),
             "text": str(text or ""),
             "dry_run": bool(dry_run),
@@ -1715,14 +2067,16 @@ class HeroClawClient:
             card=card,
         )
 
-    def patch_card(self, message_id: str, card: dict[str, Any], *, scene: str = "更新交互卡片状态") -> dict[str, Any]:
+    def patch_card(self, message_id: str, card: dict[str, Any], *, scene: str = "") -> dict[str, Any]:
+        ctx = current_heroclaw_context()
         return self._request(
             "POST",
             "/api/v1/notify/card/patch",
             {
                 "system_id": self.system_id,
                 "system_name": self.system_name,
-                "scene": scene,
+                "scene": str(scene or ctx.get("scene") or "更新交互卡片状态"),
+                "biz_key": str(ctx.get("biz_key") or "").strip(),
                 "message_id": str(message_id or "").strip(),
                 "card": card,
             },
@@ -1756,6 +2110,7 @@ class HeroClawClient:
         biz_key: str = "",
         dry_run: bool = False,
     ) -> dict[str, Any]:
+        ctx = current_heroclaw_context()
         if action == "complete":
             return self._request(
                 "POST",
@@ -1763,9 +2118,9 @@ class HeroClawClient:
                 {
                     "system_id": self.system_id,
                     "system_name": self.system_name,
-                    "scene": scene or "待办自动闭环",
+                    "scene": str(scene or ctx.get("scene") or "待办自动闭环"),
                     "task_guid": str(task_guid or existing_task_guid or "").strip(),
-                    "biz_key": str(biz_key or dedup_key or "").strip(),
+                    "biz_key": str(biz_key or dedup_key or ctx.get("biz_key") or "").strip(),
                     "dry_run": bool(dry_run),
                 },
             )
@@ -1824,20 +2179,103 @@ class HeroClawClient:
         mapping = resp.get("resolved")
         return {str(k): str(v) for k, v in mapping.items() if k and v} if isinstance(mapping, dict) else {}
 
-    def sync_rules(self, rules: list[dict[str, Any]], *, manage_path: str = "/notifications") -> bool:
+    def sync_config(
+        self,
+        rules: list[dict[str, Any]],
+        *,
+        manage_path: str = "/notifications",
+        actor: str = "",
+        change_summary: str = "",
+        audit_entry: dict[str, Any] | None = None,
+    ) -> bool:
+        """将当前业务系统的通知规则快照与变更记录同步至 HeroClaw 中心化配置接口 `/api/v1/configs/<system_id>`。"""
+        if not self.enabled:
+            return False
+        body: dict[str, Any] = {
+            "system_id": self.system_id,
+            "system_name": self.system_name,
+            "manage_path": manage_path,
+            "rules": rules,
+        }
+        if actor:
+            body["actor"] = str(actor).strip()
+        if change_summary:
+            body["change_summary"] = str(change_summary).strip()
+        if isinstance(audit_entry, dict):
+            body["audit_entry"] = audit_entry
+        try:
+            self._request(
+                "PUT",
+                f"/api/v1/configs/{urllib.parse.quote(self.system_id)}",
+                body,
+                timeout=6.0,
+            )
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def sync_rules(
+        self,
+        rules: list[dict[str, Any]],
+        *,
+        manage_path: str = "/notifications",
+        actor: str = "",
+        change_summary: str = "",
+        audit_entry: dict[str, Any] | None = None,
+    ) -> bool:
+        return self.sync_config(
+            rules,
+            manage_path=manage_path,
+            actor=actor,
+            change_summary=change_summary,
+            audit_entry=audit_entry,
+        )
+
+    def fetch_config(self) -> dict[str, Any]:
+        """从 HeroClaw 控制台拉取本系统中心化登记的通知规则配置。"""
+        if not self.enabled:
+            return {"ok": False, "rules": []}
+        try:
+            return self._request("GET", f"/api/v1/configs/{urllib.parse.quote(self.system_id)}", timeout=5.0)
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "rules": []}
+
+    def fetch_rule_audit(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        if not self.enabled:
+            return []
+        try:
+            q = urllib.parse.urlencode({"system": self.system_id, "limit": int(limit)})
+            resp = self._request("GET", f"/api/v1/audit?{q}", timeout=5.0)
+            items = resp.get("audit")
+            return items if isinstance(items, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def record_audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        rule_id: str = "",
+        rule_name: str = "",
+        summary: str = "",
+    ) -> bool:
         if not self.enabled:
             return False
         try:
             self._request(
-                "PUT",
-                f"/api/v1/systems/{urllib.parse.quote(self.system_id)}/rules",
+                "POST",
+                "/api/v1/audit",
                 {
                     "system_id": self.system_id,
                     "system_name": self.system_name,
-                    "manage_path": manage_path,
-                    "rules": rules,
+                    "actor": str(actor or "管理员").strip(),
+                    "action": str(action or "update").strip(),
+                    "rule_id": str(rule_id or "").strip(),
+                    "rule_name": str(rule_name or "").strip(),
+                    "summary": str(summary or "").strip()[:300],
                 },
-                timeout=6.0,
+                timeout=5.0,
             )
             return True
         except Exception:  # noqa: BLE001
