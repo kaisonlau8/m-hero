@@ -160,6 +160,16 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "超期阈值（天）",
                 "param_type": "number",
                 "param_default": 7,
+                "default_title_template": "{超期级别} · {门店名称}事故车跟进提醒",
+                "default_body_template": (
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**车型**：{车型}\n"
+                    "**车架号**：{车架号}\n"
+                    "**进店日期**：{进店日期}（在店 {在店天数} 天）\n"
+                    "**当前节点**：{当前节点}\n"
+                    "请尽快核实维修卡点并推进完工交付。"
+                ),
+                "default_todo_template": "{超期级别}跟进：{门店名称} {车架号后8位}（在店{在店天数}天）",
             },
             {
                 "key": "store_daily_summary",
@@ -169,6 +179,14 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "推送时刻",
                 "param_type": "text",
                 "param_default": "10:00",
+                "default_title_template": "本店在修事故车日报 · {门店名称}",
+                "default_body_template": (
+                    "**统计日期**：{快照日期}\n"
+                    "**本店在修**：{在修台数} 台\n"
+                    "**超期未结案**：{超期台数} 台\n"
+                    "请核对在修车辆节点并加快超期工单推进。"
+                ),
+                "default_todo_template": "核对本店在修事故车进度：{门店名称}（{快照日期}）",
             },
             {
                 "key": "region_national_report",
@@ -178,6 +196,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "推送时刻",
                 "param_type": "text",
                 "param_default": "10:00",
+                "default_title_template": "事故车日报汇总 · {区域}",
+                "default_body_template": (
+                    "**统计日期**：{快照日期}\n"
+                    "**辖区在修**：{在修台数} 台（超期 {超期台数} 台）\n"
+                    "明细清单已随报表同步下发，请重点督办超期车辆。"
+                ),
+                "default_todo_template": "查阅事故车日报并督办超期项：{区域}（{快照日期}）",
             },
         ],
         "variables": [
@@ -208,16 +233,16 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["store", "supervisor", "national"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "{超期级别} — 事故车超期提醒",
+                "title_template": "{超期级别} · {门店名称}事故车跟进提醒",
                 "body_template": (
                     "**门店**：{门店名称}（{区域}）\n"
                     "**车型**：{车型}\n"
                     "**车架号**：{车架号}\n"
-                    "**进店时间**：{进店日期}（已进店 {在店天数} 天）\n"
+                    "**进店日期**：{进店日期}（在店 {在店天数} 天）\n"
                     "**当前节点**：{当前节点}\n"
-                    "请尽快推进维修进度，完工后待办自动结案。"
+                    "请尽快核实维修卡点并推进完工交付。"
                 ),
-                "todo_summary_template": "{超期级别}事故车：{门店名称} {车架号后8位}（已进店{在店天数}天）",
+                "todo_summary_template": "{超期级别}跟进：{门店名称} {车架号后8位}（在店{在店天数}天）",
                 "todo_due_time": "18:00",
             },
             {
@@ -232,14 +257,14 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["store"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "门店在修事故车日报 · {门店名称}",
+                "title_template": "本店在修事故车日报 · {门店名称}",
                 "body_template": (
                     "**统计日期**：{快照日期}\n"
-                    "**本店在修台数**：{在修台数} 台\n"
+                    "**本店在修**：{在修台数} 台\n"
                     "**超期未结案**：{超期台数} 台\n"
-                    "请核对在修车辆进度并按节点推进。"
+                    "请核对在修车辆节点并加快超期工单推进。"
                 ),
-                "todo_summary_template": "核对本店在修事故车汇总：{门店名称}（{快照日期}）",
+                "todo_summary_template": "核对本店在修事故车进度：{门店名称}（{快照日期}）",
                 "todo_due_time": "18:00",
             },
             {
@@ -257,10 +282,10 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "title_template": "事故车日报汇总 · {区域}",
                 "body_template": (
                     "**统计日期**：{快照日期}\n"
-                    "**辖区在修台数**：{在修台数} 台（其中超期 {超期台数} 台）\n"
-                    "详细清单已随报表文件下发。"
+                    "**辖区在修**：{在修台数} 台（超期 {超期台数} 台）\n"
+                    "明细清单已随报表同步下发，请重点督办超期车辆。"
                 ),
-                "todo_summary_template": "查阅事故车汇总日报：{区域}（{快照日期}）",
+                "todo_summary_template": "查阅事故车日报并督办超期项：{区域}（{快照日期}）",
                 "todo_due_time": "18:00",
             },
         ],
@@ -287,6 +312,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "适用 VIP 级别",
                 "param_type": "text",
                 "param_default": "全部级别",
+                "default_title_template": "VIP 客户保养跟进提醒 · {门店名称}",
+                "default_body_template": (
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**客户**：{客户姓名}（{VIP级别}）\n"
+                    "**车架号**：{车架号}（{车系}）\n"
+                    "**跟进事项**：{任务类型}（截止 {到期日期}）\n"
+                    "请尽快安排专属接待并邀约进店保养。"
+                ),
+                "default_todo_template": "VIP 保养邀约：{门店名称} {客户姓名}（{任务类型}）",
             },
             {
                 "key": "service_health_alert",
@@ -296,6 +330,9 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "冷却间隔（分钟）",
                 "param_type": "number",
                 "param_default": 30,
+                "default_title_template": "VIP 保养提醒服务异常告警",
+                "default_body_template": "VIP 保养提醒服务巡检发现异常：{异常说明}，请及时排查恢复。",
+                "default_todo_template": "排查 VIP 保养提醒服务异常：{异常说明}",
             },
         ],
         "variables": [
@@ -309,7 +346,7 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
             {"key": "任务类型", "sample": "首保招揽", "aliases": ["task_type"]},
             {"key": "任务编码", "sample": "TK20261229001", "aliases": ["task_code"]},
             {"key": "到期日期", "sample": "2026-12-31", "aliases": ["due_at"]},
-            {"key": "异常说明", "sample": "状态探活超时", "aliases": ["error_detail"]},
+            {"key": "异常说明", "sample": "服务探活超时", "aliases": ["error_detail"]},
         ],
         "default_rules": [
             {
@@ -324,17 +361,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["store", "supervisor", "national"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "VIP 客户保养提醒",
+                "title_template": "VIP 客户保养跟进提醒 · {门店名称}",
                 "body_template": (
-                    "**门店名称**：{门店名称}（{区域}）\n"
-                    "**客户姓名**：{客户姓名}（{VIP级别}）\n"
-                    "**车架号**：{车架号}\n"
-                    "**车系**：{车系}\n"
-                    "**任务类型**：{任务类型}\n"
-                    "**到期日期**：{到期日期}\n"
-                    "请及时联系门店预约保养并完成跟进闭环。"
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**客户**：{客户姓名}（{VIP级别}）\n"
+                    "**车架号**：{车架号}（{车系}）\n"
+                    "**跟进事项**：{任务类型}（截止 {到期日期}）\n"
+                    "请尽快安排专属接待并邀约进店保养。"
                 ),
-                "todo_summary_template": "VIP 保养跟进：{门店名称} {客户姓名}（{任务类型}）",
+                "todo_summary_template": "VIP 保养邀约：{门店名称} {客户姓名}（{任务类型}）",
                 "todo_due_time": "18:00",
             },
             {
@@ -349,9 +384,9 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["admin"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "VIP 保养提醒服务状态提醒",
-                "body_template": "检测到 VIP 保养提醒服务运行状态异常：{异常说明}，请及时核查。",
-                "todo_summary_template": "排查 VIP 保养提醒服务运行异常",
+                "title_template": "VIP 保养提醒服务异常告警",
+                "body_template": "VIP 保养提醒服务巡检发现异常：{异常说明}，请及时排查恢复。",
+                "todo_summary_template": "排查 VIP 保养提醒服务异常：{异常说明}",
                 "todo_due_time": "18:00",
             },
         ],
@@ -378,6 +413,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "常规时刻",
                 "param_type": "text",
                 "param_default": "08:30",
+                "default_title_template": "区域售后指标日报已生成 · {周期}",
+                "default_body_template": (
+                    "**统计周期**：{周期}\n"
+                    "**同步状态**：{同步状态}（更新 {文件份数} 份业务表）\n"
+                    "**同步耗时**：{开始时间} ~ {完成时间}\n"
+                    "**日报文件**：{报表文件名}\n"
+                    "最新数据已同步就绪，可前往区域报表查阅。"
+                ),
+                "default_todo_template": "查阅最新区域指标日报（{周期}）",
             },
             {
                 "key": "sync_failed",
@@ -387,6 +431,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "重试次数后触发",
                 "param_type": "number",
                 "param_default": 2,
+                "default_title_template": "DMS 业务数据同步异常告警 · {周期}",
+                "default_body_template": (
+                    "**统计周期**：{周期}\n"
+                    "**当前状态**：{同步状态}\n"
+                    "**执行时段**：{开始时间} ~ {完成时间}\n"
+                    "**异常原因**：{异常原因}\n"
+                    "请登录 DMS 数据同步控制台核查登录状态并重新触发同步。"
+                ),
+                "default_todo_template": "处理 DMS 业务数据同步异常（{周期}）",
             },
         ],
         "variables": [
@@ -396,7 +449,7 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
             {"key": "开始时间", "sample": "2026-12-29 08:30:02", "aliases": ["started_at"]},
             {"key": "完成时间", "sample": "2026-12-29 08:34:18", "aliases": ["finished_at"]},
             {"key": "报表文件名", "sample": "区域各指标情况一览1229.xlsx", "aliases": ["report_name"]},
-            {"key": "异常原因", "sample": "登录会话需人工续期", "aliases": ["error"]},
+            {"key": "异常原因", "sample": "登录状态已过期，需重新登录", "aliases": ["error"]},
         ],
         "default_rules": [
             {
@@ -411,13 +464,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["group", "national"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "区域报表已生成",
+                "title_template": "区域售后指标日报已生成 · {周期}",
                 "body_template": (
-                    "**周期**：{周期}\n"
-                    "**状态**：{同步状态}（共 {文件份数} 份业务表）\n"
-                    "**开始**：{开始时间}\n"
-                    "**结束**：{完成时间}\n"
-                    "**文件**：{报表文件名}"
+                    "**统计周期**：{周期}\n"
+                    "**同步状态**：{同步状态}（更新 {文件份数} 份业务表）\n"
+                    "**同步耗时**：{开始时间} ~ {完成时间}\n"
+                    "**日报文件**：{报表文件名}\n"
+                    "最新数据已同步就绪，可前往区域报表查阅。"
                 ),
                 "todo_summary_template": "查阅最新区域指标日报（{周期}）",
                 "todo_due_time": "18:00",
@@ -434,16 +487,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["group", "national", "admin"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "区域报表同步异常（{同步状态}）",
+                "title_template": "DMS 业务数据同步异常告警 · {周期}",
                 "body_template": (
-                    "**周期**：{周期}\n"
-                    "**状态**：{同步状态}\n"
-                    "**开始**：{开始时间}\n"
-                    "**结束**：{完成时间}\n"
-                    "**原因**：{异常原因}\n"
-                    "请登录控制台检查登录状态并重新触发同步。"
+                    "**统计周期**：{周期}\n"
+                    "**当前状态**：{同步状态}\n"
+                    "**执行时段**：{开始时间} ~ {完成时间}\n"
+                    "**异常原因**：{异常原因}\n"
+                    "请登录 DMS 数据同步控制台核查登录状态并重新触发同步。"
                 ),
-                "todo_summary_template": "处理售后业务数据同步异常（{周期}）",
+                "todo_summary_template": "处理 DMS 业务数据同步异常（{周期}）",
                 "todo_due_time": "12:00",
             },
         ],
@@ -470,6 +522,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "适用指标范围",
                 "param_type": "text",
                 "param_default": "全部六项指标",
+                "default_title_template": "待审批：{申请类型} · {门店名称}",
+                "default_body_template": (
+                    "**提交人**：{申请人}（{区域}）\n"
+                    "**涉及门店**：{门店名称}\n"
+                    "**指标与单号**：{指标名称} · {业务单号}\n"
+                    "**申请说明**：{申请原因}\n"
+                    "请及时前往区域报表审批页面完成审核。"
+                ),
+                "default_todo_template": "审批{申请类型}：{门店名称}（{申请人}提交）",
             },
             {
                 "key": "exemption_reviewed",
@@ -479,6 +540,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "触发结果类型",
                 "param_type": "text",
                 "param_default": "通过及驳回",
+                "default_title_template": "审批结果通知：{审批结果} · {门店名称}",
+                "default_body_template": (
+                    "**申请类型**：{申请类型}\n"
+                    "**涉及门店**：{门店名称}（{区域}）\n"
+                    "**指标与单号**：{指标名称} · {业务单号}\n"
+                    "**审批结论**：{审批结果}\n"
+                    "**审批意见**：{审批意见}"
+                ),
+                "default_todo_template": "查看指标申请审批结果：{门店名称}（{审批结果}）",
             },
             {
                 "key": "report_published",
@@ -488,6 +558,12 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "报表类型",
                 "param_type": "text",
                 "param_default": "日报与周报",
+                "default_title_template": "区域售后指标报表已更新（{报表周期}）",
+                "default_body_template": (
+                    "**更新周期**：{报表周期}\n"
+                    "全国及各区域售后指标汇总已更新，请前往区域报表查看明细或导出报表。"
+                ),
+                "default_todo_template": "查阅区域售后指标报表（{报表周期}）",
             },
         ],
         "variables": [
@@ -515,16 +591,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["admin"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "新增指标申请待审批 · {申请类型}",
+                "title_template": "待审批：{申请类型} · {门店名称}",
                 "body_template": (
-                    "**提交人**：{申请人}\n"
-                    "**所属区域**：{区域}\n"
+                    "**提交人**：{申请人}（{区域}）\n"
                     "**涉及门店**：{门店名称}\n"
-                    "**指标项**：{指标名称}（{业务单号}）\n"
-                    "**申请原因**：{申请原因}\n"
-                    "请前往区域报表审批列表审核处理。"
+                    "**指标与单号**：{指标名称} · {业务单号}\n"
+                    "**申请说明**：{申请原因}\n"
+                    "请及时前往区域报表审批页面完成审核。"
                 ),
-                "todo_summary_template": "审批区域报表{申请类型}：{门店名称}（{申请人}提交）",
+                "todo_summary_template": "审批{申请类型}：{门店名称}（{申请人}提交）",
                 "todo_due_time": "18:00",
             },
             {
@@ -539,11 +614,11 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["applicant", "supervisor"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "指标申请审批结果 · {审批结果}",
+                "title_template": "审批结果通知：{审批结果} · {门店名称}",
                 "body_template": (
                     "**申请类型**：{申请类型}\n"
                     "**涉及门店**：{门店名称}（{区域}）\n"
-                    "**指标项**：{指标名称}（{业务单号}）\n"
+                    "**指标与单号**：{指标名称} · {业务单号}\n"
                     "**审批结论**：{审批结果}\n"
                     "**审批意见**：{审批意见}"
                 ),
@@ -564,8 +639,8 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "group_target": "",
                 "title_template": "区域售后指标报表已更新（{报表周期}）",
                 "body_template": (
-                    "**报表周期**：{报表周期}\n"
-                    "全国及各区域售后指标汇总已更新，可登录区域报表查看详情或导出报表。"
+                    "**更新周期**：{报表周期}\n"
+                    "全国及各区域售后指标汇总已更新，请前往区域报表查看明细或导出报表。"
                 ),
                 "todo_summary_template": "查阅区域售后指标报表（{报表周期}）",
                 "todo_due_time": "18:00",
@@ -594,6 +669,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "推送时刻",
                 "param_type": "text",
                 "param_default": "周一 09:40",
+                "default_title_template": "客户群覆盖与响应周报（{周期起止}）",
+                "default_body_template": (
+                    "**统计周期**：{周期起止}\n"
+                    "**在管客户群**：{客户群总数} 个（机器人覆盖率 {覆盖率}）\n"
+                    "**本周新增群**：{本周新增群数} 个（待配置机器人 {未配机器人群数} 个）\n"
+                    "**本周有效超时**：{有效超时次数} 次\n"
+                    "请关注未配机器人群补配及高频超时门店改善。"
+                ),
+                "default_todo_template": "查阅客户群覆盖与响应周报（{周期起止}）",
             },
             {
                 "key": "new_group_no_robot",
@@ -603,6 +687,14 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "未配群数阈值",
                 "param_type": "number",
                 "param_default": 1,
+                "default_title_template": "新增客户群待配机器人提醒 · {门店名称}",
+                "default_body_template": (
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**待配置群数**：{未配机器人群数} 个\n"
+                    "**涉及群名**：{群名称}\n"
+                    "请尽快为新增客户群拉入超时提醒机器人，确保客户响应及时监测。"
+                ),
+                "default_todo_template": "补配超时提醒机器人：{门店名称}（{未配机器人群数}个群）",
             },
             {
                 "key": "store_timeout_threshold",
@@ -612,6 +704,14 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "超时次数阈值",
                 "param_type": "number",
                 "param_default": 3,
+                "default_title_template": "客户群超时响应频发督办 · {门店名称}",
+                "default_body_template": (
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**有效超时次数**：{有效超时次数} 次\n"
+                    "**统计周期**：{周期起止}\n"
+                    "请核查客户群值班响应情况并尽快完成服务整改。"
+                ),
+                "default_todo_template": "督办客户群超时整改：{门店名称}（{有效超时次数}次）",
             },
         ],
         "variables": [
@@ -638,14 +738,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["group", "national"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "客户群覆盖与超时周报（{周期起止}）",
+                "title_template": "客户群覆盖与响应周报（{周期起止}）",
                 "body_template": (
                     "**统计周期**：{周期起止}\n"
                     "**在管客户群**：{客户群总数} 个（机器人覆盖率 {覆盖率}）\n"
-                    "**本周新增群**：{本周新增群数} 个（待配机器人 {未配机器人群数} 个）\n"
-                    "**本周有效超时**：{有效超时次数} 次"
+                    "**本周新增群**：{本周新增群数} 个（待配置机器人 {未配机器人群数} 个）\n"
+                    "**本周有效超时**：{有效超时次数} 次\n"
+                    "请关注未配机器人群补配及高频超时门店改善。"
                 ),
-                "todo_summary_template": "查阅客户群覆盖与超时统计周报（{周期起止}）",
+                "todo_summary_template": "查阅客户群覆盖与响应周报（{周期起止}）",
                 "todo_due_time": "18:00",
             },
             {
@@ -660,14 +761,36 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["supervisor", "store"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "新增客户群待配置提醒机器人 · {门店名称}",
+                "title_template": "新增客户群待配机器人提醒 · {门店名称}",
                 "body_template": (
-                    "**门店名称**：{门店名称}（{区域}）\n"
-                    "**待配机器人群数**：{未配机器人群数} 个\n"
-                    "**示例客户群**：{群名称}\n"
-                    "请尽快在新增客户群中配置超时提醒机器人。"
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**待配置群数**：{未配机器人群数} 个\n"
+                    "**涉及群名**：{群名称}\n"
+                    "请尽快为新增客户群拉入超时提醒机器人，确保客户响应及时监测。"
                 ),
-                "todo_summary_template": "为新增客户群配置超时机器人：{门店名称}（{未配机器人群数}个群）",
+                "todo_summary_template": "补配超时提醒机器人：{门店名称}（{未配机器人群数}个群）",
+                "todo_due_time": "18:00",
+            },
+            {
+                "id": "cleaner_timeout_alert",
+                "name": "门店有效超时频发督办提醒",
+                "enabled": False,
+                "is_builtin": True,
+                "trigger_type": "store_timeout_threshold",
+                "trigger_params": {"threshold": 3},
+                "delivery_mode": "both",
+                "msg_format": "card",
+                "recipient_roles": ["supervisor", "store"],
+                "custom_recipients": [],
+                "group_target": "",
+                "title_template": "客户群超时响应频发督办 · {门店名称}",
+                "body_template": (
+                    "**门店**：{门店名称}（{区域}）\n"
+                    "**有效超时次数**：{有效超时次数} 次\n"
+                    "**统计周期**：{周期起止}\n"
+                    "请核查客户群值班响应情况并尽快完成服务整改。"
+                ),
+                "todo_summary_template": "督办客户群超时整改：{门店名称}（{有效超时次数}次）",
                 "todo_due_time": "18:00",
             },
         ],
@@ -694,6 +817,18 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "交付后天数",
                 "param_type": "number",
                 "param_default": 89,
+                "default_title_template": "NSS 调研前日回访提醒 · {门店名称}",
+                "default_body_template": (
+                    "车架号：{车架号}\n"
+                    "交付日期：{交付日期}\n"
+                    "车牌号：{车牌号}\n"
+                    "车系：{车系}\n"
+                    "车型：{车型}\n"
+                    "交付门店：{门店名称}\n"
+                    "门店服务经理：{售后负责人}\n"
+                    "该客户明日将收到 NSS 满意度调研问卷，请提前做好回访关怀与服务跟进。"
+                ),
+                "default_todo_template": "NSS 调研前日回访：{门店名称} {车架号后6位}",
             },
             {
                 "key": "weekly_nss_report",
@@ -703,6 +838,12 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "推送时刻",
                 "param_type": "text",
                 "param_default": "周一 09:30",
+                "default_title_template": "NSS 问卷填写率周报（{周期起止}）",
+                "default_body_template": (
+                    "NSS 问卷周报｜{周期起止}\n"
+                    "本周累计提醒 {提醒台数} 台，已填写 {已填台数} 台，问卷填写率 {填写率}。"
+                ),
+                "default_todo_template": "查阅 NSS 问卷填写率周报（{周期起止}）",
             },
         ],
         "variables": [
@@ -733,7 +874,7 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["store", "supervisor"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "NSS 满意度问卷回访提醒 · {门店名称}",
+                "title_template": "NSS 调研前日回访提醒 · {门店名称}",
                 "body_template": (
                     "车架号：{车架号}\n"
                     "交付日期：{交付日期}\n"
@@ -742,9 +883,9 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                     "车型：{车型}\n"
                     "交付门店：{门店名称}\n"
                     "门店服务经理：{售后负责人}\n"
-                    "该用户明天将会收到 NSS 满意度调研问卷，请及时跟进！"
+                    "该客户明日将收到 NSS 满意度调研问卷，请提前做好回访关怀与服务跟进。"
                 ),
-                "todo_summary_template": "[NSS 问卷提醒] {门店名称} {车架号后6位}",
+                "todo_summary_template": "NSS 调研前日回访：{门店名称} {车架号后6位}",
                 "todo_due_time": "18:00",
             },
             {
@@ -759,12 +900,12 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["group", "national"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "NSS 周报｜{周期起止}",
+                "title_template": "NSS 问卷填写率周报（{周期起止}）",
                 "body_template": (
-                    "NSS 周报｜{周期起止}（北京时间）\n"
-                    "本周共提醒 {提醒台数} 台，已填写 {已填台数} 台（填写率 {填写率}）。"
+                    "NSS 问卷周报｜{周期起止}\n"
+                    "本周累计提醒 {提醒台数} 台，已填写 {已填台数} 台，问卷填写率 {填写率}。"
                 ),
-                "todo_summary_template": "审阅 NSS 问卷填写率周报（{周期起止}）",
+                "todo_summary_template": "查阅 NSS 问卷填写率周报（{周期起止}）",
                 "todo_due_time": "18:00",
             },
         ],
@@ -790,6 +931,14 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "巡检时刻",
                 "param_type": "text",
                 "param_default": "08:10",
+                "default_title_template": "门店联系人信息待补全提醒 · {区域}",
+                "default_body_template": (
+                    "**所属区域**：{区域}\n"
+                    "**涉及门店**：{门店编码} {门店名称}\n"
+                    "**待补全项**：{缺漏事项}\n"
+                    "请前往猛士联络人及时完善联系人及飞书账号信息。"
+                ),
+                "default_todo_template": "补全门店联系人：{门店编码} {门店名称}",
             },
             {
                 "key": "store_status_changed",
@@ -799,6 +948,15 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "监控变更类型",
                 "param_type": "text",
                 "param_default": "新增 / 退网 / 恢复",
+                "default_title_template": "门店状态变更通知 · {门店名称}",
+                "default_body_template": (
+                    "**涉及门店**：{门店编码} {门店名称}（{区域}）\n"
+                    "**变更类型**：{变更类型}\n"
+                    "**操作人**：{操作人}\n"
+                    "**变更说明**：{变更说明}\n"
+                    "请相关负责人做好服务衔接与通知确认。"
+                ),
+                "default_todo_template": "确认门店状态交接：{门店编码} {门店名称}（{变更类型}）",
             },
         ],
         "variables": [
@@ -807,7 +965,7 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
             {"key": "区域", "sample": "华中区", "aliases": ["region"]},
             {"key": "服务督导", "sample": "张督导", "aliases": ["supervisor_name"]},
             {"key": "待补全门店数", "sample": "2", "aliases": ["incomplete_count"]},
-            {"key": "缺漏事项", "sample": "缺少售后业务负责人手机号", "aliases": ["issue_summary"]},
+            {"key": "缺漏事项", "sample": "缺少售后业务负责人飞书账号", "aliases": ["issue_summary"]},
             {"key": "变更类型", "sample": "门店退网", "aliases": ["change_action"]},
             {"key": "操作人", "sample": "管理员", "aliases": ["actor"]},
             {"key": "变更说明", "sample": "业务调整移交同城中心店", "aliases": ["change_note"]},
@@ -825,12 +983,12 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["supervisor", "store", "admin"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "门店联络人信息待补全提醒",
+                "title_template": "门店联系人信息待补全提醒 · {区域}",
                 "body_template": (
                     "**所属区域**：{区域}\n"
                     "**涉及门店**：{门店编码} {门店名称}\n"
-                    "**待完善项**：{缺漏事项}\n"
-                    "请登录猛士联络人补全联系人及有效飞书手机号，补全后待办自动完成。"
+                    "**待补全项**：{缺漏事项}\n"
+                    "请前往猛士联络人及时完善联系人及飞书账号信息。"
                 ),
                 "todo_summary_template": "补全门店联系人：{门店编码} {门店名称}",
                 "todo_due_time": "18:00",
@@ -849,12 +1007,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "group_target": "",
                 "title_template": "门店状态变更通知 · {门店名称}",
                 "body_template": (
-                    "**门店**：{门店编码} {门店名称}（{区域}）\n"
+                    "**涉及门店**：{门店编码} {门店名称}（{区域}）\n"
                     "**变更类型**：{变更类型}\n"
                     "**操作人**：{操作人}\n"
-                    "**说明**：{变更说明}"
+                    "**变更说明**：{变更说明}\n"
+                    "请相关负责人做好服务衔接与通知确认。"
                 ),
-                "todo_summary_template": "确认门店状态变更交接：{门店编码} {门店名称}",
+                "todo_summary_template": "确认门店状态交接：{门店编码} {门店名称}（{变更类型}）",
                 "todo_due_time": "18:00",
             },
         ],
@@ -880,6 +1039,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "待归属群数阈值",
                 "param_type": "number",
                 "param_default": 1,
+                "default_title_template": "客户群待指派门店提醒（{待归属群数} 个）",
+                "default_body_template": (
+                    "**待指派客户群**：{待归属群数} 个\n"
+                    "**示例群名**：{示例群名称}\n"
+                    "请前往门店与用户分群完成客户群的门店归属指派。"
+                ),
+                "default_todo_template": "指派未归属门店客户群（共{待归属群数}个）",
             },
             {
                 "key": "unmapped_store_detected",
@@ -889,6 +1055,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "待归并条数阈值",
                 "param_type": "number",
                 "param_default": 1,
+                "default_title_template": "待归并门店名称确认提醒（{待归并数} 条）",
+                "default_body_template": (
+                    "**待归并数量**：{待归并数} 条\n"
+                    "**示例名称**：{示例门店名称}\n"
+                    "请前往门店与用户分群确认与在网标准门店的对应关系。"
+                ),
+                "default_todo_template": "确认待归并门店名称（共{待归并数}条）",
             },
             {
                 "key": "segment_updated",
@@ -898,6 +1071,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "param_label": "通知范围",
                 "param_type": "text",
                 "param_default": "分群变更与导入",
+                "default_title_template": "门店与用户分群已更新 · {分群名称}",
+                "default_body_template": (
+                    "**分群名称**：{分群名称}\n"
+                    "**操作人**：{操作人}\n"
+                    "分群名单已完成更新，可前往门店与用户分群查阅最新范围。"
+                ),
+                "default_todo_template": "复核更新后的分群名单：{分群名称}",
             },
         ],
         "variables": [
@@ -921,11 +1101,11 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["supervisor", "admin"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "客户群待指派归属门店提醒（{待归属群数} 个）",
+                "title_template": "客户群待指派门店提醒（{待归属群数} 个）",
                 "body_template": (
-                    "**待归属客户群**：{待归属群数} 个\n"
-                    "**示例群名称**：{示例群名称}\n"
-                    "请登录门店与用户分群系统完成客户群门店指派。"
+                    "**待指派客户群**：{待归属群数} 个\n"
+                    "**示例群名**：{示例群名称}\n"
+                    "请前往门店与用户分群完成客户群的门店归属指派。"
                 ),
                 "todo_summary_template": "指派未归属门店客户群（共{待归属群数}个）",
                 "todo_due_time": "18:00",
@@ -942,13 +1122,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["admin"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "新增待归并门店名称提醒（{待归并数} 条）",
+                "title_template": "待归并门店名称确认提醒（{待归并数} 条）",
                 "body_template": (
                     "**待归并数量**：{待归并数} 条\n"
                     "**示例名称**：{示例门店名称}\n"
-                    "请前往门店归并页面确认与在网标准门店的对应关系。"
+                    "请前往门店与用户分群确认与在网标准门店的对应关系。"
                 ),
-                "todo_summary_template": "处理待归并门店名称（{待归并数}条）",
+                "todo_summary_template": "确认待归并门店名称（共{待归并数}条）",
                 "todo_due_time": "18:00",
             },
         ],
@@ -1173,7 +1353,7 @@ def validate_template_placeholders(
 
 
 def validate_custom_recipients_input(raw: Any) -> list[str]:
-    """校验额外指定接收人手机号格式，避免错误手机号被静默忽略。"""
+    """校验额外指定接收人（支持按 open_id 选择目录人员，或填 11 位手机号添加外部人员）。"""
     if raw is None or raw == "" or raw == []:
         return []
     entries: list[str] = []
@@ -1193,9 +1373,16 @@ def validate_custom_recipients_input(raw: Any) -> list[str]:
             if isinstance(item, str) and item.strip():
                 entries.append(item.strip())
             elif isinstance(item, dict):
+                oid = str(item.get("open_id") or "").strip()
                 ph = str(item.get("phone") or item.get("mobile") or "").strip()
+                if oid:
+                    if ph:
+                        entries.append(ph)
+                    continue
                 if ph:
                     entries.append(ph)
+                else:
+                    return ["额外指定接收人需选择通讯录人员或填写 11 位手机号"]
     else:
         return ["额外指定接收人格式无效"]
 
@@ -1279,7 +1466,7 @@ def normalize_custom_recipients(raw: Any) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     seen: set[str] = set()
     if isinstance(raw, str):
-        # 支持 "张三:13800138000, 13900139000" 简写格式
+        # 兼容历史 "张三:13800138000, 13900139000" 简写格式
         parts = [p.strip() for p in re.split(r"[,，;\n]+", raw) if p.strip()]
         parsed_list: list[dict[str, str]] = []
         for part in parts:
@@ -1293,18 +1480,72 @@ def normalize_custom_recipients(raw: Any) -> list[dict[str, str]]:
     if not isinstance(raw, list):
         return items
     for entry in raw:
+        oid = ""
+        phone = ""
+        name = ""
         if isinstance(entry, str):
-            phone = normalize_mobile(entry)
-            name = ""
+            s = entry.strip()
+            if s.startswith("ou_"):
+                oid = s
+            else:
+                phone = normalize_mobile(s)
         elif isinstance(entry, dict):
+            oid = str(entry.get("open_id") or "").strip()
             phone = normalize_mobile(entry.get("phone") or entry.get("mobile") or "")
             name = str(entry.get("name") or "").strip()[:40]
         else:
             continue
-        if len(phone) == 11 and phone.startswith("1") and phone not in seen:
-            seen.add(phone)
-            items.append({"name": name or f"尾号{phone[-4:]}", "phone": phone})
+        valid_phone = phone if (len(phone) == 11 and phone.startswith("1")) else ""
+        key = oid or valid_phone
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        rec: dict[str, str] = {"name": name or (f"尾号{valid_phone[-4:]}" if valid_phone else "指定人员")}
+        if valid_phone:
+            rec["phone"] = valid_phone
+        if oid:
+            rec["open_id"] = oid
+        items.append(rec)
     return items
+
+
+def _trigger_default_templates(system_id: str, trigger_type: str) -> tuple[str, str, str]:
+    spec = get_system_spec(system_id)
+    for t in spec.get("triggers") or []:
+        if t.get("key") == trigger_type:
+            dt = str(t.get("default_title_template") or "").strip()
+            db = str(t.get("default_body_template") or "").strip()
+            dd = str(t.get("default_todo_template") or "").strip()
+            if dt or db or dd:
+                return dt, db, dd
+    for r in spec.get("default_rules") or []:
+        if r.get("trigger_type") == trigger_type:
+            return (
+                str(r.get("title_template") or "").strip(),
+                str(r.get("body_template") or "").strip(),
+                str(r.get("todo_summary_template") or "").strip(),
+            )
+    return "", "", ""
+
+
+def _upgrade_legacy_placeholder_rule(rule: dict[str, Any], *, system_id: str) -> dict[str, Any]:
+    """安全迁移：将旧版新建规则的机械占位套话升级为对应场景的自然业务模板（不动手工改写模板）。"""
+    body = str(rule.get("body_template") or "")
+    todo = str(rule.get("todo_summary_template") or "")
+    title = str(rule.get("title_template") or "")
+    is_legacy_body = ("关注对象：{" in body and (len(body.strip()) <= 80 or "请及时查看并跟进处理" in body))
+    is_legacy_todo = ("跟进处理" in todo and "事项：{" in todo)
+    if not (is_legacy_body or is_legacy_todo):
+        return rule
+    dt, db, dd = _trigger_default_templates(system_id, str(rule.get("trigger_type") or ""))
+    out = dict(rule)
+    if is_legacy_body and db:
+        out["body_template"] = db
+        if dt and "提醒 · {" in title:
+            out["title_template"] = dt
+    if is_legacy_todo and dd:
+        out["todo_summary_template"] = dd
+    return out
 
 
 def normalize_notify_rule(raw: dict[str, Any], *, system_id: str) -> dict[str, Any]:
@@ -1442,7 +1683,10 @@ class NotifyConfigStore:
         for item in raw_rules:
             if not isinstance(item, dict):
                 continue
-            norm = normalize_notify_rule(item, system_id=self.system_id)
+            norm = _upgrade_legacy_placeholder_rule(
+                normalize_notify_rule(item, system_id=self.system_id),
+                system_id=self.system_id,
+            )
             if norm["id"] in builtin_ids:
                 norm["is_builtin"] = True
                 saved_by_id[norm["id"]] = norm
@@ -2290,6 +2534,154 @@ class HeroClawClient:
         except Exception:  # noqa: BLE001
             return {"logs": [], "summary": {}}
 
+    def fetch_recipients_directory(self) -> list[dict[str, str]]:
+        """从 HeroClaw 控制台拉取全系统去重人员目录（仅姓名/open_id/角色/区域/门店，不含手机号）。"""
+        if not self.enabled:
+            return []
+        try:
+            resp = self._request("GET", "/api/v1/recipients/directory", timeout=5.0)
+            items = resp.get("directory")
+            return items if isinstance(items, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
+
+_PHONE_LIKE_RE = re.compile(r"^(?:\+?86)?1[3-9]\d{9}$")
+_MASKED_PHONE_RE = re.compile(r"^1[3-9]\d\*{4}\d{4}$")
+_GENERIC_NAMES = frozenset({"", "指定接收人", "原待办接收人", "测试接收人", "控制台测试接收人", "指定人员", "外部测试账号"})
+
+
+def _read_local_contacts_directory() -> tuple[list[dict[str, str]], dict[str, str], dict[str, str]]:
+    """优雅读取本地 MHERO_CONTACTS_EXPORT_PATH（store_directory.json），返回 (选项列表, phone->name, open_id->name)。"""
+    candidates: list[Path] = []
+    env_p = (os.getenv("MHERO_CONTACTS_EXPORT_PATH") or "").strip()
+    if env_p:
+        candidates.append(Path(env_p))
+    candidates.append(Path("/home/ubuntu/m-hero-run/data/contacts/store_directory.json"))
+    target = next((p for p in candidates if p.is_file()), None)
+    if target is None:
+        return [], {}, {}
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return [], {}, {}
+    options: list[dict[str, str]] = []
+    phone_to_name: dict[str, str] = {}
+    oid_to_name: dict[str, str] = {}
+    seen_oid: set[str] = set()
+
+    def _add(name: str, oid: str, phone: str, role_label: str, region: str = "", store_name: str = "") -> None:
+        nm = str(name or "").strip()
+        o = str(oid or "").strip()
+        ph = normalize_mobile(phone)
+        if not nm or _PHONE_LIKE_RE.match(nm):
+            return
+        if ph and len(ph) == 11:
+            phone_to_name.setdefault(ph, nm)
+        if o:
+            oid_to_name.setdefault(o, nm)
+            if o not in seen_oid:
+                seen_oid.add(o)
+                options.append(
+                    {
+                        "name": nm,
+                        "open_id": o,
+                        "role_label": role_label,
+                        "region": str(region or "").strip(),
+                        "store_name": str(store_name or "").strip(),
+                    }
+                )
+
+    for sp in doc.get("supervisors") or []:
+        if not isinstance(sp, dict):
+            continue
+        regs = sp.get("regions") or []
+        reg_str = "、".join(str(r) for r in regs if r) if isinstance(regs, list) else str(regs or "")
+        _add(sp.get("name", ""), sp.get("open_id", ""), sp.get("phone", ""), "区域服务督导", region=reg_str)
+
+    for st in doc.get("stores") or []:
+        if not isinstance(st, dict) or st.get("status") == "retired":
+            continue
+        s_name = str(st.get("name") or "").strip()
+        s_reg = str(st.get("region") or "").strip()
+        sup = st.get("supervisor")
+        if isinstance(sup, dict):
+            _add(sup.get("name", ""), sup.get("open_id", ""), sup.get("phone", ""), "区域服务督导", region=s_reg)
+        for mgr in st.get("service_managers") or []:
+            if isinstance(mgr, dict):
+                _add(mgr.get("name", ""), mgr.get("open_id", ""), mgr.get("phone", ""), "门店售后负责人", region=s_reg, store_name=s_name)
+
+    return options, phone_to_name, oid_to_name
+
+
+def load_staff_directory_options(
+    system_id: str = "",
+    *,
+    heroclaw_client: HeroClawClient | None = None,
+) -> list[dict[str, str]]:
+    """拉取全系统去重人员目录（HeroClaw 优先，本地 store_directory.json 兜底），不含任何明文手机号。"""
+    hc = heroclaw_client or (HeroClawClient(system_id or "heroclaw") if is_heroclaw_enabled() else None)
+    remote = hc.fetch_recipients_directory() if (hc is not None and hc.enabled) else []
+    local_opts, _, _ = _read_local_contacts_directory()
+    merged: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for src in (remote, local_opts):
+        for item in src:
+            if not isinstance(item, dict):
+                continue
+            oid = str(item.get("open_id") or "").strip()
+            nm = str(item.get("name") or "").strip()
+            if not oid or not nm or oid in seen:
+                continue
+            seen.add(oid)
+            merged.append(
+                {
+                    "name": nm,
+                    "open_id": oid,
+                    "role_label": str(item.get("role_label") or "").strip(),
+                    "region": str(item.get("region") or "").strip(),
+                    "store_name": str(item.get("store_name") or "").strip(),
+                }
+            )
+    merged.sort(key=lambda x: (0 if "管理员" in x["role_label"] or "全国" in x["role_label"] else (1 if "督导" in x["role_label"] else 2), x["name"]))
+    return merged
+
+
+def resolve_display_name(
+    raw_name: Any,
+    *,
+    open_id: str = "",
+    phone: str = "",
+    staff_directory: Sequence[dict[str, Any]] | None = None,
+) -> str:
+    """将手机号/尾号/占位称呼安全解析为真实用户姓名；若已是姓名则原样返回。"""
+    s = str(raw_name or "").strip()
+    oid = str(open_id or "").strip()
+    ph = normalize_mobile(phone or (s if _PHONE_LIKE_RE.match(s) else ""))
+
+    is_needs_resolve = (
+        s in _GENERIC_NAMES
+        or bool(_PHONE_LIKE_RE.match(s))
+        or bool(_MASKED_PHONE_RE.match(s))
+        or s.startswith("尾号")
+    )
+    if not is_needs_resolve:
+        return s
+
+    if staff_directory:
+        if oid:
+            for item in staff_directory:
+                if str(item.get("open_id") or "").strip() == oid and item.get("name"):
+                    return str(item["name"]).strip()
+    _, phone_map, oid_map = _read_local_contacts_directory()
+    if oid and oid in oid_map:
+        return oid_map[oid]
+    if ph and ph in phone_map:
+        return phone_map[ph]
+    if s and not _PHONE_LIKE_RE.match(s) and not _MASKED_PHONE_RE.match(s) and not s.startswith("尾号"):
+        return s
+    return "指定人员"
+
 
 def dispatch_rule_to_recipients(
     store: NotifyConfigStore,
@@ -2350,14 +2742,19 @@ def dispatch_rule_to_recipients(
         )
 
     for custom in rule.get("custom_recipients") or []:
+        if not isinstance(custom, dict):
+            continue
+        oid = str(custom.get("open_id") or "").strip()
         ph = normalize_mobile(custom.get("phone") or "")
-        if ph and ph not in seen_keys:
-            seen_keys.add(ph)
+        key = oid or ph
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            nm = resolve_display_name(custom.get("name") or "", open_id=oid, phone=ph)
             targets.append(
                 {
-                    "name": str(custom.get("name") or f"尾号{ph[-4:]}").strip(),
+                    "name": nm,
                     "role": "national",
-                    "open_id": "",
+                    "open_id": oid,
                     "phone": ph,
                     "chat_id": "",
                     "webhook_url": "",

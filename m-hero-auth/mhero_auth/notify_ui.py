@@ -1,17 +1,17 @@
 """全系统统一的 BoardUI「通知管理」界面渲染器与 Flask / FastAPI 路由适配器。
 
-遵循 AGENTS.md 与 INTERACTION.md 硬约束：
-- 严禁出现实心倒三角（零三角字符）与内部技术/工程自白词汇（「四不写」）。
+遵循 AGENTS.md 与 Impeccable craft-floor / distill / polish 硬约束：
+- 严禁出现实心倒三角（零三角字符）、自述型页面副标题、单边粗色条及内部工程词汇（「四不写」）。
+- 所有界面、收件人标签、人员选择器与操作人一律展示用户姓名，不展示手机号（外部人员手机号仅在折叠添加表单中输入）。
 - 下拉框统一走设计系统 `.ant-select`（36px 高度，`padding: 7px 38px 7px 12px; line-height: 20px` + 22×22 圆角方块线性箭头）。
-- 对话框主体严格采用 `24px` 内边距，关闭按钮统一 `.ds-close`。
-- 最近通知记录使用 `.ds-collapse` 折叠承接。
+- 对话框严格采用 `24px` 内边距、内部 `<form>` flex 滚动链、`overscroll-behavior: contain` 与背景滚动锁。
+- 最近通知记录与规则变更记录使用 `.ds-collapse` 折叠承接。
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 from html import escape
-import json
 import re
 from typing import Any, Callable
 
@@ -25,8 +25,10 @@ from .heroclaw import (
     NotifyConfigStore,
     allowed_variables_for_system,
     build_simple_feishu_card,
+    load_staff_directory_options,
     normalize_mobile,
     render_template_text,
+    resolve_display_name,
     safe_json_for_subfilter,
     sample_context_for_system,
     validate_notify_rule_payload,
@@ -60,17 +62,66 @@ def resolve_heroclaw_console_url(host_header: str, system_id: str = "") -> str:
     return f"{base}/"
 
 
+def _sanitize_rules_for_ui(
+    rules: list[dict[str, Any]],
+    staff_directory: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """确保传给前端展示的规则自定义接收人与修改人均解析为用户姓名，且不暴露原始手机号。"""
+    oid_by_name = {str(s["name"]): str(s["open_id"]) for s in staff_directory if s.get("name") and s.get("open_id")}
+    cleaned_rules: list[dict[str, Any]] = []
+    for r in rules:
+        rc = dict(r)
+        rc["updated_by"] = resolve_display_name(
+            rc.get("updated_by") or "系统",
+            staff_directory=staff_directory,
+        )
+        ui_customs: list[dict[str, str]] = []
+        for c in rc.get("custom_recipients") or []:
+            if not isinstance(c, dict):
+                continue
+            oid = str(c.get("open_id") or "").strip()
+            ph = normalize_mobile(c.get("phone") or "")
+            nm = resolve_display_name(c.get("name") or "", open_id=oid, phone=ph, staff_directory=staff_directory)
+            if not oid and nm in oid_by_name:
+                oid = oid_by_name[nm]
+            entry: dict[str, str] = {"name": nm}
+            if oid:
+                entry["open_id"] = oid
+            elif ph:
+                entry["phone"] = ph
+            ui_customs.append(entry)
+        rc["custom_recipients"] = ui_customs
+        cleaned_rules.append(rc)
+    return cleaned_rules
+
+
+def _sanitize_audit_for_ui(
+    audit: list[dict[str, Any]],
+    staff_directory: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in audit:
+        if not isinstance(item, dict):
+            continue
+        cp = dict(item)
+        cp["actor"] = resolve_display_name(cp.get("actor") or "管理员", staff_directory=staff_directory)
+        out.append(cp)
+    return out
+
+
 def build_config_payload(
     store: NotifyConfigStore,
     *,
     can_edit: bool = True,
     default_test_phone: str = "",
+    current_actor_name: str = "",
 ) -> dict[str, Any]:
     spec = store.spec()
-    rules = store.list_rules()
-    audit = store.list_audit(limit=25)
-    allowed_vars, _ = allowed_variables_for_system(store.system_id)
     hc = HeroClawClient(store.system_id)
+    staff_directory = load_staff_directory_options(store.system_id, heroclaw_client=hc)
+    rules = _sanitize_rules_for_ui(store.list_rules(), staff_directory)
+    audit = _sanitize_audit_for_ui(store.list_audit(limit=25), staff_directory)
+    allowed_vars, _ = allowed_variables_for_system(store.system_id)
     remote = hc.fetch_recent_logs(limit=12) if hc.enabled else {"logs": [], "summary": {}}
     logs = remote.get("logs") if isinstance(remote.get("logs"), list) else []
     summary = remote.get("summary") if isinstance(remote.get("summary"), dict) else {}
@@ -84,14 +135,23 @@ def build_config_payload(
     people_7d_raw = summary.get("people_7d")
     people_7d = int(people_7d_raw) if people_7d_raw is not None else max(notify_7d, todo_7d)
 
+    actor_nm = resolve_display_name(
+        current_actor_name,
+        phone=default_test_phone,
+        staff_directory=staff_directory,
+    ) if (current_actor_name or default_test_phone) else ""
+    if actor_nm == "指定人员":
+        actor_nm = ""
+
     return {
         "ok": True,
         "can_edit": bool(can_edit),
-        "default_test_phone": _clean_test_phone(default_test_phone) if can_edit else "",
+        "current_actor_name": actor_nm,
+        "has_default_test_phone": bool(_clean_test_phone(default_test_phone)) if can_edit else False,
+        "staff_directory": staff_directory,
         "system": {
             "id": spec["id"],
             "name": spec["name"],
-            "description": spec.get("description", ""),
             "roles": spec.get("roles", []),
             "triggers": spec.get("triggers", []),
             "variables": spec.get("variables", []),
@@ -127,12 +187,14 @@ def handle_save_rule(
     errors = validate_notify_rule_payload(payload, system_id=store.system_id)
     if errors:
         return 400, {"ok": False, "error": errors[0], "errors": errors}
-    saved = store.upsert_rule(payload, actor=actor or "管理员")
+    clean_actor = resolve_display_name(actor or "管理员")
+    saved = store.upsert_rule(payload, actor=clean_actor)
+    staff_dir = load_staff_directory_options(store.system_id)
     return 200, {
         "ok": True,
         "rule": saved,
-        "rules": store.list_rules(),
-        "audit": store.list_audit(limit=25),
+        "rules": _sanitize_rules_for_ui(store.list_rules(), staff_dir),
+        "audit": _sanitize_audit_for_ui(store.list_audit(limit=25), staff_dir),
     }
 
 
@@ -153,12 +215,14 @@ def handle_toggle_rule(
         new_state = bool(payload.get("enabled"))
     else:
         new_state = not bool(existing.get("enabled"))
-    updated = store.set_enabled(rule_id, new_state, actor=actor or "管理员")
+    clean_actor = resolve_display_name(actor or "管理员")
+    updated = store.set_enabled(rule_id, new_state, actor=clean_actor)
+    staff_dir = load_staff_directory_options(store.system_id)
     return 200, {
         "ok": True,
         "rule": updated,
-        "rules": store.list_rules(),
-        "audit": store.list_audit(limit=25),
+        "rules": _sanitize_rules_for_ui(store.list_rules(), staff_dir),
+        "audit": _sanitize_audit_for_ui(store.list_audit(limit=25), staff_dir),
     }
 
 
@@ -171,16 +235,18 @@ def handle_delete_rule(
 ) -> tuple[int, dict[str, Any]]:
     if not can_edit:
         return 403, {"ok": False, "error": "当前账号无权操作通知规则"}
-    ok, action = store.delete_or_reset_rule(rule_id, actor=actor or "管理员")
+    clean_actor = resolve_display_name(actor or "管理员")
+    ok, action = store.delete_or_reset_rule(rule_id, actor=clean_actor)
     if not ok:
         return 404, {"ok": False, "error": "未找到对应的通知规则"}
     msg = "已恢复默认配置" if action == "reset" else "通知规则已删除"
+    staff_dir = load_staff_directory_options(store.system_id)
     return 200, {
         "ok": True,
         "action": action,
         "message": msg,
-        "rules": store.list_rules(),
-        "audit": store.list_audit(limit=25),
+        "rules": _sanitize_rules_for_ui(store.list_rules(), staff_dir),
+        "audit": _sanitize_audit_for_ui(store.list_audit(limit=25), staff_dir),
     }
 
 
@@ -204,18 +270,28 @@ def handle_test_rule(
     if rule is None:
         return 404, {"ok": False, "error": "未找到要测试的通知规则"}
 
+    test_open_id = str(payload.get("test_open_id") or payload.get("open_id") or "").strip()
     phone = normalize_mobile(payload.get("test_phone") or "")
     has_dry_flag = "dry_run" in payload
     dry_run = bool(payload.get("dry_run")) if has_dry_flag else False
-    # 严禁未指定测试手机号时触发群发；仅显式 dry_run=True 允许演练，否则强制 11 位单个测试手机号
-    if not dry_run and not _MOBILE_RE.match(phone):
+    # 严禁未指定单个测试接收人时触发群发；真实发送必须指定通讯录接收人（open_id）或 11 位测试手机号
+    if not dry_run and not test_open_id and not _MOBILE_RE.match(phone):
         return 400, {
             "ok": False,
-            "error": "真实测试发送必须填写有效的 11 位测试接收手机号（仅发测试人，严禁群发），或切换为演练验证模式",
+            "error": "真实测试发送请选择一位测试接收人，或输入有效的 11 位测试手机号（仅发测试人，严禁群发）",
         }
 
+    clean_actor = resolve_display_name(actor or "管理员")
+    recip_name = resolve_display_name(
+        payload.get("recipient_name") or (clean_actor if test_open_id else ""),
+        open_id=test_open_id,
+        phone=phone,
+    )
+    if recip_name == "指定人员":
+        recip_name = clean_actor if test_open_id else "外部测试账号"
+
     ctx = sample_context_for_system(store.system_id)
-    ctx["操作人"] = actor or "管理员"
+    ctx["操作人"] = clean_actor
     spec = store.spec()
     title = render_template_text(rule.get("title_template", ""), ctx, system_id=store.system_id)
     body = render_template_text(rule.get("body_template", ""), ctx, system_id=store.system_id)
@@ -242,13 +318,16 @@ def handle_test_rule(
                     "origin_name": spec["name"],
                     "system": store.system_id,
                 }
+                if test_open_id:
+                    todo_obj["assignee_open_ids"] = [test_open_id]
             res = hc.send(
                 channel=mode,
                 sub_type="interactive" if card else "text",
                 scene=f"{rule['name']}（测试）",
                 rule_id=rule["id"],
-                phone=phone,
-                recipient_name=str(payload.get("recipient_name") or actor or "测试接收人"),
+                open_id=test_open_id,
+                phone="" if test_open_id else phone,
+                recipient_name=recip_name,
                 recipient_role="admin",
                 title=title,
                 text=body,
@@ -271,7 +350,7 @@ def handle_test_rule(
                 "dry_run": dry_run,
                 "rendered": {"title": title, "body": body, "todo_summary": todo_summary, "delivery_mode": mode},
                 "heroclaw": res,
-                "message": "演练记录已登记至 HeroClaw 通知控制台" if dry_run else "已通过 HeroClaw 发送测试通知",
+                "message": "演练记录已登记至 HeroClaw 通知控制台" if dry_run else f"已向 {recip_name} 发送测试通知",
             }
         except Exception as exc:  # noqa: BLE001
             if not dry_run:
@@ -306,19 +385,17 @@ _PANEL_CSS = """
 .hc-rule-card {
   background: var(--ant-color-bg-container, #fff);
   border: 1px solid var(--ant-color-split, #ebebeb);
-  border-left: 3.5px solid var(--color-button-ghost-foreground, #1447e6);
   border-radius: var(--radius-2xl, 16px);
   padding: 18px 20px;
   display: flex; flex-direction: column; gap: 12px;
   transition: box-shadow .16s ease, border-color .16s ease;
 }
 .hc-rule-card.is-off {
-  border-left-color: var(--color-border-button-default, #d4d4d4);
   background: var(--color-background-secondary-default, #fafafa);
-  opacity: .88;
+  opacity: .86;
 }
 @media (hover: hover) {
-  .hc-rule-card:hover { box-shadow: var(--shadow-sm, 0 2px 8px rgba(0,0,0,.05)); }
+  .hc-rule-card:hover { border-color: var(--color-border-button-hover, #d4d4d4); box-shadow: var(--shadow-sm, 0 2px 8px rgba(0,0,0,.05)); }
 }
 .hc-rule-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .hc-rule-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
@@ -330,7 +407,7 @@ _PANEL_CSS = """
 .hc-meta-lbl { font-size: 12px; font-weight: 600; color: var(--color-text-secondary, #737373); }
 .hc-meta-val { font-size: 13.5px; color: var(--color-text-primary, #0a0a0a); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; line-height: 1.45; }
 .hc-tpl-preview { display: grid; grid-template-columns: 1fr; gap: 8px; font-size: 13px; color: var(--color-text-secondary, #525252); }
-.hc-tpl-box { padding: 10px 12px; border-radius: 10px; border: 1px dashed var(--color-border-button-default, #e5e5e5); background: var(--ant-color-bg-container, #fff); white-space: pre-wrap; word-break: break-word; line-height: 1.55; color: var(--color-text-primary, #171717); }
+.hc-tpl-box { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--ant-color-split, #ebebeb); background: var(--ant-color-bg-container, #fff); white-space: pre-wrap; word-break: break-word; line-height: 1.55; color: var(--color-text-primary, #171717); }
 .hc-tpl-head { font-weight: 600; margin-bottom: 4px; color: var(--color-button-ghost-foreground, #1447e6); }
 
 .hc-tag { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap; }
@@ -341,15 +418,16 @@ _PANEL_CSS = """
 .hc-tag-off { background: #f3f4f6; color: #6b7280; }
 .hc-tag-role { background: var(--color-background-primary-default, #fff); border: 1px solid var(--color-border-button-default, #e5e5e5); color: var(--color-text-primary, #262626); font-weight: 500; }
 
-/* BoardUI 弹窗规范：内边距严格 24px */
+/* BoardUI 弹窗规范：内边距严格 24px，内部滚动，锁定背景 */
 .hc-modal-mask {
   position: fixed; inset: 0; z-index: 1200;
   background: var(--color-overlay, rgba(15, 23, 42, .45));
   display: none; align-items: center; justify-content: center; padding: 16px;
+  overscroll-behavior: contain;
 }
 .hc-modal-mask.is-open { display: flex; }
 .hc-modal-dialog {
-  width: min(720px, 100%); max-height: 90vh;
+  width: min(680px, 100%); max-height: 90vh;
   background: var(--ant-color-bg-container, #fff);
   border: 1px solid var(--ant-color-split, #ebebeb);
   border-radius: 18px;
@@ -357,41 +435,56 @@ _PANEL_CSS = """
   display: flex; flex-direction: column; overflow: hidden;
 }
 .hc-modal-dialog.is-sm { width: min(500px, 100%); }
+.hc-modal-dialog > form {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; margin: 0;
+}
 .hc-modal-head {
   padding: 18px 24px; border-bottom: 1px solid var(--ant-color-split, #ebebeb);
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: none;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
 }
 .hc-modal-head h3 { margin: 0; font-size: 17px; font-weight: 600; color: var(--color-text-primary, #0a0a0a); }
-.hc-modal-body { padding: 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+.hc-modal-body {
+  padding: 24px;
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+  display: flex; flex-direction: column; gap: 16px;
+}
 .hc-modal-foot {
   padding: 16px 24px; border-top: 1px solid var(--ant-color-split, #ebebeb);
   background: var(--color-background-secondary-default, #fafafa);
-  display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex: none;
+  display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-shrink: 0;
 }
 
 .hc-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 @media (max-width: 640px) { .hc-form-grid { grid-template-columns: 1fr; } }
 .hc-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.hc-field > label { font-size: 13px; font-weight: 600; color: var(--color-text-primary, #171717); line-height: 1.35; }
-.hc-field-hint { font-size: 12px; color: var(--color-text-secondary, #737373); line-height: 1.4; }
+.hc-field > label, .hc-label-row > label { font-size: 13px; font-weight: 600; color: var(--color-text-primary, #171717); line-height: 1.35; }
+.hc-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .hc-field input.ant-input { height: 36px; padding: 7px 12px; line-height: 20px; width: 100%; box-sizing: border-box; }
 .hc-field select.ant-select { height: 36px; padding: 7px 38px 7px 12px; line-height: 20px; width: 100%; box-sizing: border-box; }
-.hc-field textarea.ant-input { min-height: 104px; padding: 9px 12px; line-height: 1.55; width: 100%; resize: vertical; box-sizing: border-box; }
+.hc-field textarea.ant-input { min-height: 100px; padding: 9px 12px; line-height: 1.55; width: 100%; resize: vertical; box-sizing: border-box; }
 
-.hc-mode-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 640px) { .hc-mode-cards { grid-template-columns: 1fr; } }
-.hc-mode-opt {
-  display: flex; flex-direction: column; gap: 3px; padding: 10px 12px;
-  border: 1.5px solid var(--color-border-button-default, #e5e5e5);
-  border-radius: 12px; cursor: pointer; background: var(--ant-color-bg-container, #fff);
-  transition: border-color .15s ease, background-color .15s ease;
+/* 单行 3 选 1 分段控件 */
+.hc-seg-group {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px;
+  padding: 4px; border-radius: 11px;
+  background: var(--color-background-secondary-default, #f3f4f6);
+  border: 1px solid var(--ant-color-split, #e5e5e5);
 }
-.hc-mode-opt-top { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 600; color: var(--color-text-primary, #0a0a0a); }
-.hc-mode-opt-top input[type="radio"] { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--color-button-ghost-foreground, #1447e6); }
-.hc-mode-opt-sub { font-size: 12px; color: var(--color-text-secondary, #737373); padding-left: 23px; }
-.hc-mode-opt:has(input:checked) {
-  border-color: var(--color-button-ghost-foreground, #1447e6);
-  background: var(--color-pill-tab-blue-selected-background, #eff6ff);
+@media (max-width: 560px) { .hc-seg-group { grid-template-columns: 1fr; } }
+.hc-seg-opt {
+  position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; padding: 0 10px; border-radius: 8px; cursor: pointer;
+  font-size: 13px; font-weight: 500; color: var(--color-text-secondary, #525252);
+  transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
+  user-select: none; white-space: nowrap;
+}
+.hc-seg-opt input[type="radio"] { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
+.hc-seg-opt:has(input:checked) {
+  background: var(--ant-color-bg-container, #fff);
+  color: var(--color-button-ghost-foreground, #1447e6);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .08);
 }
 
 .hc-role-picks { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -407,10 +500,50 @@ _PANEL_CSS = """
   color: var(--color-button-ghost-foreground, #1447e6); font-weight: 600;
 }
 
-.hc-var-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* 按姓名搜索多选人员组件 */
+.hc-picker-wrap { position: relative; display: flex; flex-direction: column; gap: 8px; }
+.hc-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.hc-chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+  border-radius: 999px; background: #eff6ff; color: #1d4ed8; font-size: 12.5px; font-weight: 600;
+}
+.hc-chip-x {
+  border: 0; background: transparent; color: inherit; cursor: pointer; padding: 0;
+  width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; font-size: 14px; line-height: 1;
+}
+.hc-chip-x:hover { background: rgba(29, 78, 216, .14); }
+.hc-picker-dd {
+  display: none; position: absolute; left: 0; right: 0; top: 100%; margin-top: 4px;
+  max-height: 210px; overflow-y: auto; overscroll-behavior: contain; z-index: 20;
+  background: var(--ant-color-bg-container, #fff); border: 1px solid var(--ant-color-split, #e5e5e5);
+  border-radius: 12px; box-shadow: 0 10px 28px rgba(15, 23, 42, .12); padding: 4px;
+}
+.hc-picker-dd.is-open { display: block; }
+.hc-picker-opt {
+  width: 100%; text-align: left; border: 0; background: transparent; cursor: pointer;
+  padding: 7px 10px; border-radius: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 13px; color: var(--color-text-primary, #171717);
+}
+.hc-picker-opt:hover { background: var(--color-dropdown-item-hover-background, #f5f5f5); }
+.hc-picker-meta { font-size: 12px; color: var(--color-text-secondary, #737373); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 60%; }
+
+.hc-ext-fold, .hc-preview-fold {
+  border: 1px solid var(--ant-color-split, #ebebeb); border-radius: 10px;
+  background: var(--color-background-secondary-default, #fafafa); padding: 8px 12px;
+}
+.hc-ext-fold > summary, .hc-preview-fold > summary {
+  cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--color-button-ghost-foreground, #1447e6);
+  list-style: none; display: inline-flex; align-items: center; gap: 6px; user-select: none;
+}
+.hc-ext-fold > summary::-webkit-details-marker, .hc-preview-fold > summary::-webkit-details-marker { display: none; }
+.hc-ext-row { display: grid; grid-template-columns: 1fr 1.2fr auto; gap: 8px; margin-top: 10px; align-items: center; }
+@media (max-width: 560px) { .hc-ext-row { grid-template-columns: 1fr; } }
+
+.hc-var-bar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .hc-var-chip {
-  display: inline-flex; align-items: center; height: 26px; padding: 0 9px;
-  border: 1px solid var(--color-border-button-default, #e5e5e5); border-radius: 7px;
+  display: inline-flex; align-items: center; height: 24px; padding: 0 8px;
+  border: 1px solid var(--color-border-button-default, #e5e5e5); border-radius: 6px;
   background: var(--color-background-secondary-default, #f5f5f5);
   color: var(--color-text-primary, #262626); font-size: 12px; cursor: pointer;
 }
@@ -418,12 +551,7 @@ _PANEL_CSS = """
   .hc-var-chip:hover { border-color: var(--color-button-ghost-foreground, #1447e6); color: var(--color-button-ghost-foreground, #1447e6); }
 }
 
-.hc-live-preview {
-  padding: 14px 16px; border-radius: 12px;
-  background: var(--color-background-secondary-default, #f8fafc);
-  border: 1px solid #dbeafe; display: flex; flex-direction: column; gap: 10px;
-}
-.hc-live-preview-title { font-size: 12.5px; font-weight: 600; color: #1d4ed8; display: flex; align-items: center; gap: 6px; }
+.hc-live-preview { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
 .hc-live-card {
   background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 11px 14px;
   font-size: 13px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
@@ -443,7 +571,6 @@ def _render_audit_table_html(audit: list[dict[str, Any]]) -> str:
         return (
             '<div class="ant-empty" style="padding:18px 0">'
             '<div class="ant-empty-title">暂无规则变更记录</div>'
-            '<div class="ant-empty-desc">新增、修改、启停或恢复默认通知规则后，将自动留存操作人与变更摘要。</div>'
             "</div>"
         )
     rows_html = []
@@ -471,10 +598,16 @@ def render_notify_management_panel(
     *,
     can_edit: bool = True,
     default_test_phone: str = "",
+    current_actor_name: str = "",
     extra_top_html: str = "",
 ) -> str:
     """渲染可嵌入任意业务系统主体容器内的「通知管理」完整 HTML + 交互脚本。"""
-    data = build_config_payload(store, can_edit=can_edit, default_test_phone=default_test_phone)
+    data = build_config_payload(
+        store,
+        can_edit=can_edit,
+        default_test_phone=default_test_phone,
+        current_actor_name=current_actor_name,
+    )
     spec = data["system"]
     kpis = data["kpis"]
     logs = data["recent_logs"]
@@ -485,7 +618,7 @@ def render_notify_management_panel(
         '<button type="button" class="ant-btn ant-btn-primary" id="hc-btn-new">'
         '<svg class="ai" aria-hidden="true"><use href="#i-plus"/></svg>新建通知规则</button>'
         if can_edit
-        else '<span class="ant-tag">只读浏览（仅可查看规则与预览模板）</span>'
+        else '<span class="ant-tag">只读浏览</span>'
     )
 
     log_rows_html = []
@@ -499,7 +632,7 @@ def render_notify_management_panel(
             "<tr>"
             f'<td data-label="发送时间">{escape(str(item.get("created_at") or "—"))}</td>'
             f'<td data-label="触发场景" data-card-title>{escape(str(item.get("scene") or "—"))}</td>'
-            f'<td data-label="发送形式"><span class="hc-tag {ch_cls}">{ch}</span></td>'
+            f'<td data-label="发送方式"><span class="hc-tag {ch_cls}">{ch}</span></td>'
             f'<td data-label="接收对象">{escape(str(item.get("recipient_name") or "—"))}</td>'
             f'<td data-label="标题摘要">{escape(str(item.get("title") or "—"))}</td>'
             f'<td data-label="状态"><span class="hc-tag {st_cls}">{escape(st_lbl)}</span></td>'
@@ -507,15 +640,14 @@ def render_notify_management_panel(
         )
     if not log_rows_html:
         logs_table = (
-            '<div class="ant-empty" style="padding:20px 0">'
+            '<div class="ant-empty" style="padding:18px 0">'
             '<div class="ant-empty-title">暂无最近通知记录</div>'
-            '<div class="ant-empty-desc">规则触发或执行测试发送后，记录将实时汇聚至 HeroClaw 通知控制台。</div>'
             "</div>"
         )
     else:
         logs_table = (
             '<div class="ant-table-wrap"><table class="ant-table">'
-            "<thead><tr><th>发送时间</th><th>触发场景</th><th>发送形式</th><th>接收对象</th><th>标题摘要</th><th>状态</th></tr></thead>"
+            "<thead><tr><th>发送时间</th><th>触发场景</th><th>发送方式</th><th>接收对象</th><th>标题摘要</th><th>状态</th></tr></thead>"
             f'<tbody>{"".join(log_rows_html)}</tbody></table></div>'
         )
 
@@ -528,7 +660,6 @@ def render_notify_management_panel(
   <header class="ant-page-header">
     <div class="ant-page-header-heading">
       <h1>通知管理</h1>
-      <p class="ant-page-header-sub">配置「{escape(spec['name'])}」在什么情况下给谁发通知、选择发送飞书消息通知或创建飞书待办，以及定制消息模板；全部通知统一经 HeroClaw 发送并留存日志。</p>
     </div>
     <div class="ant-page-header-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <a class="ant-btn" href="/notifications/heroclaw" target="_blank" rel="noopener">
@@ -542,17 +673,14 @@ def render_notify_management_panel(
     <div class="hc-nm-kpi">
       <div class="hc-nm-kpi-lbl">已启用规则</div>
       <div class="hc-nm-kpi-val is-blue" id="hc-kpi-enabled">{kpis['enabled_rules']} / {kpis['total_rules']}</div>
-      <div class="hc-nm-kpi-sub">按业务条件自动触发</div>
     </div>
     <div class="hc-nm-kpi">
-      <div class="hc-nm-kpi-lbl">发送飞书通知规则</div>
+      <div class="hc-nm-kpi-lbl">飞书通知规则</div>
       <div class="hc-nm-kpi-val" id="hc-kpi-notify">{kpis['notify_rules']}</div>
-      <div class="hc-nm-kpi-sub">支持交互卡片与文本消息</div>
     </div>
     <div class="hc-nm-kpi">
-      <div class="hc-nm-kpi-lbl">创建飞书待办规则</div>
+      <div class="hc-nm-kpi-lbl">飞书待办规则</div>
       <div class="hc-nm-kpi-val" id="hc-kpi-todo">{kpis['todo_rules']}</div>
-      <div class="hc-nm-kpi-sub">支持自动跟进与闭环完成</div>
     </div>
     <div class="hc-nm-kpi">
       <div class="hc-nm-kpi-lbl">近 7 日触达人数</div>
@@ -580,7 +708,7 @@ def render_notify_management_panel(
   </div>
 </div>
 
-<!-- 编辑 / 新建通知规则弹窗（24px 标准留白） -->
+<!-- 编辑 / 新建通知规则弹窗（24px 标准留白，内部滚动） -->
 <div class="hc-modal-mask" id="hc-rule-modal" role="dialog" aria-modal="true" aria-labelledby="hc-modal-title">
   <div class="hc-modal-dialog">
     <div class="hc-modal-head">
@@ -599,128 +727,124 @@ def render_notify_management_panel(
           <div class="hc-field">
             <label for="hc-f-enabled">启用状态</label>
             <select id="hc-f-enabled" class="ant-select">
-              <option value="1">启用（满足条件自动发送）</option>
-              <option value="0">停用（暂停该规则发送）</option>
+              <option value="1">启用</option>
+              <option value="0">停用</option>
             </select>
           </div>
         </div>
 
         <div class="hc-form-grid">
           <div class="hc-field">
-            <label for="hc-f-trigger">触发场景（在什么情况下发）</label>
+            <label for="hc-f-trigger">触发条件</label>
             <select id="hc-f-trigger" class="ant-select"></select>
-            <div class="hc-field-hint" id="hc-trigger-desc"></div>
           </div>
           <div class="hc-field" id="hc-param-wrap">
-            <label for="hc-f-param" id="hc-param-label">触发条件参数</label>
+            <label for="hc-f-param" id="hc-param-label">条件参数</label>
             <input type="text" id="hc-f-param" class="ant-input" placeholder="">
           </div>
         </div>
 
         <div class="hc-field">
-          <label>发送形式（发飞书通知还是飞书待办）</label>
-          <div class="hc-mode-cards">
-            <label class="hc-mode-opt">
-              <span class="hc-mode-opt-top"><input type="radio" name="hc_delivery_mode" value="notify">仅发飞书通知</span>
-              <span class="hc-mode-opt-sub">发送私聊卡片、文本或群通知</span>
-            </label>
-            <label class="hc-mode-opt">
-              <span class="hc-mode-opt-top"><input type="radio" name="hc_delivery_mode" value="todo">仅发飞书待办</span>
-              <span class="hc-mode-opt-sub">直接进入接收人飞书待办清单</span>
-            </label>
-            <label class="hc-mode-opt">
-              <span class="hc-mode-opt-top"><input type="radio" name="hc_delivery_mode" value="both" checked>飞书通知 + 待办</span>
-              <span class="hc-mode-opt-sub">同时发送消息通知并创建待办</span>
-            </label>
+          <label>发送方式</label>
+          <div class="hc-seg-group" role="radiogroup" aria-label="发送方式">
+            <label class="hc-seg-opt"><input type="radio" name="hc_delivery_mode" value="notify">仅发飞书通知</label>
+            <label class="hc-seg-opt"><input type="radio" name="hc_delivery_mode" value="todo">仅发飞书待办</label>
+            <label class="hc-seg-opt"><input type="radio" name="hc_delivery_mode" value="both" checked>飞书通知 + 待办</label>
           </div>
         </div>
 
         <div class="hc-field">
-          <label>接收对象（给谁发）</label>
+          <label>接收对象</label>
           <div class="hc-role-picks" id="hc-role-picks"></div>
         </div>
 
-        <div class="hc-form-grid">
-          <div class="hc-field">
-            <label for="hc-f-custom">额外指定接收人（可选）</label>
-            <input type="text" id="hc-f-custom" class="ant-input" placeholder="格式：姓名:手机号，多人用逗号分隔">
-            <div class="hc-field-hint">按手机号自动匹配飞书账号并投递通知或待办</div>
+        <div class="hc-field" id="hc-group-wrap" style="display:none">
+          <label for="hc-f-group">目标飞书群组</label>
+          <input type="text" id="hc-f-group" class="ant-input" placeholder="填写群机器人地址，留空使用默认群">
+        </div>
+
+        <div class="hc-field">
+          <label for="hc-staff-search">额外指定接收人</label>
+          <div class="hc-picker-wrap">
+            <div class="hc-chips" id="hc-custom-chips"></div>
+            <input type="text" id="hc-staff-search" class="ant-input" autocomplete="off" placeholder="输入姓名、区域或门店搜索添加">
+            <div class="hc-picker-dd" id="hc-staff-dropdown" role="listbox"></div>
           </div>
-          <div class="hc-field" id="hc-group-wrap">
-            <label for="hc-f-group">目标飞书群组或群机器人地址（可选）</label>
-            <input type="text" id="hc-f-group" class="ant-input" placeholder="勾选目标飞书群组时填写，留空使用系统默认群">
+          <details class="hc-ext-fold" id="hc-ext-add-fold">
+            <summary>+ 添加其他人员</summary>
+            <div class="hc-ext-row">
+              <input type="text" id="hc-ext-name" class="ant-input" maxlength="40" placeholder="姓名">
+              <input type="text" id="hc-ext-phone" class="ant-input" maxlength="20" placeholder="11 位手机号">
+              <button type="button" class="ant-btn ant-btn-sm" id="hc-ext-add-btn">添加</button>
+            </div>
+          </details>
+        </div>
+
+        <div id="hc-notify-head-row" class="hc-form-grid">
+          <div class="hc-field">
+            <label for="hc-f-title">通知标题模板</label>
+            <input type="text" id="hc-f-title" class="ant-input" maxlength="200" placeholder="输入通知标题">
+          </div>
+          <div class="hc-field">
+            <label for="hc-f-format">消息样式</label>
+            <select id="hc-f-format" class="ant-select">
+              <option value="card">飞书交互卡片</option>
+              <option value="text">飞书文本消息</option>
+            </select>
           </div>
         </div>
 
         <div class="hc-field">
-          <label>点击插入业务变量</label>
-          <div class="hc-var-bar" id="hc-var-bar"></div>
-        </div>
-
-        <div id="hc-notify-tpl-section" style="display:flex;flex-direction:column;gap:12px">
-          <div class="hc-form-grid">
-            <div class="hc-field">
-              <label for="hc-f-title">通知标题模板</label>
-              <input type="text" id="hc-f-title" class="ant-input" maxlength="200" placeholder="输入通知卡片或消息标题">
-            </div>
-            <div class="hc-field">
-              <label for="hc-f-format">消息呈现样式</label>
-              <select id="hc-f-format" class="ant-select">
-                <option value="card">飞书交互卡片</option>
-                <option value="text">飞书文本消息</option>
-              </select>
-            </div>
+          <div class="hc-label-row">
+            <label for="hc-f-body" id="hc-body-label">通知正文模板</label>
+            <div class="hc-var-bar" id="hc-var-bar"></div>
           </div>
-          <div class="hc-field">
-            <label for="hc-f-body">通知正文模板</label>
-            <textarea id="hc-f-body" class="ant-input" placeholder="编写通知正文内容，支持点击上方变量标签插入动态字段"></textarea>
-          </div>
+          <textarea id="hc-f-body" class="ant-input" placeholder="输入消息正文内容"></textarea>
         </div>
 
         <div id="hc-todo-tpl-section" class="hc-form-grid">
           <div class="hc-field">
             <label for="hc-f-todo-summary">飞书待办标题模板</label>
-            <input type="text" id="hc-f-todo-summary" class="ant-input" maxlength="300" placeholder="显示在飞书任务中心里的待办摘要">
+            <input type="text" id="hc-f-todo-summary" class="ant-input" maxlength="300" placeholder="输入待办标题">
           </div>
           <div class="hc-field">
-            <label for="hc-f-todo-due">待办当日截止时刻</label>
+            <label for="hc-f-todo-due">待办截止时刻</label>
             <input type="text" id="hc-f-todo-due" class="ant-input" value="18:00" placeholder="18:00">
           </div>
         </div>
 
-        <div class="hc-live-preview">
-          <div class="hc-live-preview-title"><svg class="ai" aria-hidden="true"><use href="#i-eye"/></svg>实时渲染预览（代入示例业务数据）</div>
-          <div class="hc-live-card" id="hc-preview-notify">
-            <div class="hc-live-card-hd" id="hc-preview-title"></div>
-            <div id="hc-preview-body"></div>
+        <details class="hc-preview-fold" id="hc-preview-fold">
+          <summary><svg class="ai" aria-hidden="true"><use href="#i-eye"/></svg>展开预览示例效果</summary>
+          <div class="hc-live-preview">
+            <div class="hc-live-card" id="hc-preview-notify">
+              <div class="hc-live-card-hd" id="hc-preview-title"></div>
+              <div id="hc-preview-body"></div>
+            </div>
+            <div class="hc-live-card" id="hc-preview-todo"></div>
           </div>
-          <div class="hc-live-card" id="hc-preview-todo"></div>
-        </div>
+        </details>
       </div>
       <div class="hc-modal-foot">
         <button type="button" class="ant-btn" id="hc-modal-cancel">取消</button>
-        <button type="submit" class="ant-btn ant-btn-primary" id="hc-modal-save">保存通知配置</button>
+        <button type="submit" class="ant-btn ant-btn-primary" id="hc-modal-save">保存配置</button>
       </div>
     </form>
   </div>
 </div>
 
-<!-- 只读预览弹窗（24px 标准留白，供只读用户及管理员快速预览渲染效果） -->
+<!-- 只读预览弹窗（24px 标准留白） -->
 <div class="hc-modal-mask" id="hc-preview-modal" role="dialog" aria-modal="true" aria-labelledby="hc-pv-title">
   <div class="hc-modal-dialog is-sm">
     <div class="hc-modal-head">
-      <h3 id="hc-pv-title">模板渲染预览</h3>
+      <h3 id="hc-pv-title">模板预览</h3>
       <button type="button" class="ds-close" id="hc-pv-close" aria-label="关闭"><svg class="ai" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div class="hc-modal-body">
-      <div class="hc-live-preview">
-        <div class="hc-live-preview-title"><svg class="ai" aria-hidden="true"><use href="#i-eye"/></svg>代入示例业务数据后的呈现效果</div>
-        <div class="hc-live-card" id="hc-pv-notify">
-          <div class="hc-live-card-hd" id="hc-pv-notify-title"></div>
-          <div id="hc-pv-notify-body"></div>
-        </div>
-        <div class="hc-live-card" id="hc-pv-todo"></div>
+      <div class="hc-live-card" id="hc-pv-notify">
+        <div class="hc-live-card-hd" id="hc-pv-notify-title"></div>
+        <div id="hc-pv-notify-body"></div>
       </div>
+      <div class="hc-live-card" id="hc-pv-todo"></div>
     </div>
     <div class="hc-modal-foot">
       <button type="button" class="ant-btn ant-btn-primary" id="hc-pv-ok">关闭</button>
@@ -728,7 +852,7 @@ def render_notify_management_panel(
   </div>
 </div>
 
-<!-- 二次确认弹窗（停用 / 恢复默认 / 删除前必弹出，24px 标准留白） -->
+<!-- 二次确认弹窗（停用 / 恢复默认 / 删除，24px 标准留白） -->
 <div class="hc-modal-mask" id="hc-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="hc-cf-title">
   <div class="hc-modal-dialog is-sm">
     <div class="hc-modal-head">
@@ -745,35 +869,44 @@ def render_notify_management_panel(
   </div>
 </div>
 
-<!-- 测试发送弹窗（24px 标准留白，严禁群发） -->
+<!-- 测试发送弹窗（24px 标准留白，按姓名选择测试接收人，严禁群发） -->
 <div class="hc-modal-mask" id="hc-test-modal" role="dialog" aria-modal="true" aria-labelledby="hc-test-title">
   <div class="hc-modal-dialog is-sm">
     <div class="hc-modal-head">
-      <h3 id="hc-test-title">测试发送通知规则</h3>
+      <h3 id="hc-test-title">测试发送</h3>
       <button type="button" class="ds-close" id="hc-test-close" aria-label="关闭"><svg class="ai" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <form id="hc-test-form" novalidate>
       <div class="hc-modal-body">
         <input type="hidden" id="hc-test-rule-id" value="">
-        <div class="hc-inline-alert is-warn">安全提示：测试发送仅投递至下方指定的单个测试手机号，不会向门店、督导或飞书群组群发。</div>
+        <div class="hc-inline-alert is-warn">测试发送仅投递给指定的单人测试账号，不会向门店、督导或群组群发。</div>
         <div class="hc-field">
           <label for="hc-test-mode">测试方式</label>
           <select id="hc-test-mode" class="ant-select">
-            <option value="real">真实发送（仅向下方指定测试手机号发送测试通知或待办）</option>
-            <option value="dry">演练验证（仅渲染模板并记入演练日志，不实际发送消息）</option>
+            <option value="real">真实发送（发送给指定测试接收人）</option>
+            <option value="dry">演练验证（仅预览并记入演练日志）</option>
           </select>
         </div>
-        <div class="hc-field" id="hc-test-phone-wrap">
-          <label for="hc-test-phone">测试接收人手机号（必填）</label>
-          <input type="text" id="hc-test-phone" class="ant-input" maxlength="20" placeholder="请输入 11 位飞书绑定手机号（仅发此测试人）">
-          <div class="hc-field-hint">真实测试发送必须明确指定测试接收手机号，防止误触发全量通知。</div>
+        <div id="hc-test-target-wrap" style="display:flex;flex-direction:column;gap:12px">
+          <div class="hc-field">
+            <label for="hc-test-staff-search">测试接收人</label>
+            <input type="text" id="hc-test-staff-search" class="ant-input" autocomplete="off" placeholder="输入姓名筛选人员">
+            <select id="hc-test-staff-select" class="ant-select"></select>
+          </div>
+          <details class="hc-ext-fold" id="hc-test-ext-fold">
+            <summary>其他外部测试账号（输入手机号）</summary>
+            <div style="margin-top:10px" class="hc-field">
+              <label for="hc-test-phone">外部测试手机号</label>
+              <input type="text" id="hc-test-phone" class="ant-input" maxlength="20" placeholder="输入 11 位飞书绑定手机号">
+            </div>
+          </details>
         </div>
         <div class="hc-inline-alert is-err" id="hc-test-error" style="display:none" role="alert"></div>
         <div class="hc-live-card" id="hc-test-result" style="display:none"></div>
       </div>
       <div class="hc-modal-foot">
         <button type="button" class="ant-btn" id="hc-test-cancel">关闭</button>
-        <button type="submit" class="ant-btn ant-btn-primary" id="hc-test-submit">立即执行测试</button>
+        <button type="submit" class="ant-btn ant-btn-primary" id="hc-test-submit">执行测试</button>
       </div>
     </form>
   </div>
@@ -790,12 +923,15 @@ _PANEL_JS = r"""
   if (!bootEl) return;
   var state = JSON.parse(bootEl.textContent || '{}');
   var spec = state.system || {};
+  var staffDir = Array.isArray(state.staff_directory) ? state.staff_directory : [];
   var triggersByKey = {};
   (spec.triggers || []).forEach(function(t){ triggersByKey[t.key] = t; });
   var rolesByKey = {};
   (spec.roles || []).forEach(function(r){ rolesByKey[r.key] = r.label; });
   var allowedVars = new Set(spec.allowed_variables || []);
   var activeInput = null;
+  var selectedCustoms = [];
+  var tplManuallyEdited = false;
   var AUDIT_ACTION_LABELS = {
     create: '新建规则',
     update: '修改配置',
@@ -818,6 +954,12 @@ _PANEL_JS = r"""
     } else {
       alert(msg);
     }
+  }
+
+  function syncBodyScrollLock() {
+    var anyOpen = document.querySelectorAll('.hc-modal-mask.is-open').length > 0;
+    document.documentElement.classList.toggle('ds-modal-open', anyOpen);
+    if (document.body) document.body.classList.toggle('ds-modal-open', anyOpen);
   }
 
   function renderTpl(tpl) {
@@ -875,24 +1017,12 @@ _PANEL_JS = r"""
       if (!payload.todo_summary_template) return '请填写飞书待办标题模板';
       var e3 = validateTplText(payload.todo_summary_template, '飞书待办标题模板');
       if (e3) return e3;
+      if (payload.body_template) {
+        var e4 = validateTplText(payload.body_template, '待办说明模板');
+        if (e4) return e4;
+      }
       if (payload.todo_due_time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(payload.todo_due_time)) {
         return '待办截止时刻格式须为 HH:MM（例如 18:00）';
-      }
-    }
-    var customRaw = String(payload.custom_recipients || '').trim();
-    if (customRaw) {
-      var parts = customRaw.split(/[,，;\n]+/).map(function(x){ return x.trim(); }).filter(Boolean);
-      for (var i = 0; i < parts.length; i++) {
-        var part = parts[i];
-        var ph = part;
-        var idx = part.indexOf(':');
-        if (idx < 0) idx = part.indexOf('：');
-        if (idx >= 0) ph = part.slice(idx + 1).trim();
-        var digits = ph.replace(/\D/g, '');
-        if (digits.length === 13 && digits.slice(0, 2) === '86') digits = digits.slice(2);
-        if (!/^1[3-9]\d{9}$/.test(digits)) {
-          return '额外指定接收人手机号格式有误（需 11 位手机号）：' + part;
-        }
       }
     }
     return '';
@@ -922,7 +1052,7 @@ _PANEL_JS = r"""
     if (!box) return;
     var list = audit || state.audit || [];
     if (!list.length) {
-      box.innerHTML = '<div class="ant-empty" style="padding:18px 0"><div class="ant-empty-title">暂无规则变更记录</div><div class="ant-empty-desc">新增、修改、启停或恢复默认通知规则后，将自动留存操作人与变更摘要。</div></div>';
+      box.innerHTML = '<div class="ant-empty" style="padding:18px 0"><div class="ant-empty-title">暂无规则变更记录</div></div>';
       return;
     }
     var rows = list.map(function(it){
@@ -949,7 +1079,7 @@ _PANEL_JS = r"""
       return;
     }
     box.innerHTML = rules.map(function(r){
-      var t = triggersByKey[r.trigger_type] || { label: r.trigger_type, desc: '' };
+      var t = triggersByKey[r.trigger_type] || { label: r.trigger_type };
       var paramText = '';
       if (t.param_key && r.trigger_params && r.trigger_params[t.param_key] !== undefined && r.trigger_params[t.param_key] !== '') {
         paramText = ' · ' + esc(t.param_label || '参数') + '：' + esc(r.trigger_params[t.param_key]);
@@ -958,23 +1088,23 @@ _PANEL_JS = r"""
         return '<span class="hc-tag hc-tag-role">' + esc(rolesByKey[rk] || rk) + '</span>';
       }).join('');
       var customTags = (r.custom_recipients || []).map(function(c){
-        return '<span class="hc-tag hc-tag-role">' + esc(c.name) + '（' + esc(c.phone) + '）</span>';
+        return '<span class="hc-tag hc-tag-role">' + esc(c.name || '指定人员') + '</span>';
       }).join('');
       var whoHtml = (roleTags + customTags) || '<span style="color:#737373">未选择接收对象</span>';
 
       var tplBlocks = [];
       if (r.delivery_mode === 'notify' || r.delivery_mode === 'both') {
         var fmtLbl = r.msg_format === 'text' ? '文本消息' : '交互卡片';
-        tplBlocks.push('<div class="hc-tpl-box"><div class="hc-tpl-head">飞书通知模板（' + fmtLbl + '）：' + esc(r.title_template) + '</div>' + esc(r.body_template) + '</div>');
+        tplBlocks.push('<div class="hc-tpl-box"><div class="hc-tpl-head">飞书通知（' + fmtLbl + '）：' + esc(r.title_template) + '</div>' + esc(r.body_template) + '</div>');
       }
       if (r.delivery_mode === 'todo' || r.delivery_mode === 'both') {
-        tplBlocks.push('<div class="hc-tpl-box"><div class="hc-tpl-head">飞书待办模板（当日 ' + esc(r.todo_due_time || '18:00') + ' 截止）</div>' + esc(r.todo_summary_template) + '</div>');
+        tplBlocks.push('<div class="hc-tpl-box"><div class="hc-tpl-head">飞书待办（当日 ' + esc(r.todo_due_time || '18:00') + ' 截止）</div>' + esc(r.todo_summary_template) + '</div>');
       }
 
       var btns = '';
       if (state.can_edit) {
         btns =
-          '<button type="button" class="ant-btn ant-btn-sm" data-act="edit" data-id="' + esc(r.id) + '"><svg class="ai" aria-hidden="true"><use href="#i-edit"/></svg>配置模板与条件</button>' +
+          '<button type="button" class="ant-btn ant-btn-sm" data-act="edit" data-id="' + esc(r.id) + '"><svg class="ai" aria-hidden="true"><use href="#i-edit"/></svg>编辑</button>' +
           '<button type="button" class="ant-btn ant-btn-sm" data-act="test" data-id="' + esc(r.id) + '"><svg class="ai" aria-hidden="true"><use href="#i-play-circle"/></svg>测试发送</button>' +
           '<button type="button" class="ant-btn ant-btn-sm" data-act="toggle" data-id="' + esc(r.id) + '">' + (r.enabled ? '停用' : '启用') + '</button>' +
           '<button type="button" class="ant-btn ant-btn-sm" data-act="delete" data-id="' + esc(r.id) + '">' + (r.is_builtin ? '恢复默认' : '删除') + '</button>';
@@ -996,8 +1126,8 @@ _PANEL_JS = r"""
             '<div class="hc-rule-actions">' + btns + '</div>' +
           '</div>' +
           '<div class="hc-rule-meta">' +
-            '<div class="hc-meta-item"><div class="hc-meta-lbl">在什么情况下触发</div><div class="hc-meta-val"><span>' + esc(t.label) + paramText + '</span></div></div>' +
-            '<div class="hc-meta-item"><div class="hc-meta-lbl">发给谁</div><div class="hc-meta-val">' + whoHtml + '</div></div>' +
+            '<div class="hc-meta-item"><div class="hc-meta-lbl">触发条件</div><div class="hc-meta-val"><span>' + esc(t.label) + paramText + '</span></div></div>' +
+            '<div class="hc-meta-item"><div class="hc-meta-lbl">接收对象</div><div class="hc-meta-val">' + whoHtml + '</div></div>' +
           '</div>' +
           '<div class="hc-tpl-preview">' + tplBlocks.join('') + '</div>' +
           '<div class="hc-rule-foot"><span>' + footInfo + '</span><span>' + (r.is_builtin ? '内置规则' : '自定义规则') + '</span></div>' +
@@ -1006,6 +1136,99 @@ _PANEL_JS = r"""
     }).join('');
   }
 
+  /* ---- 人员搜索多选组件（仅展示姓名，不显示手机号） ---- */
+  function customKey(item) {
+    return item.open_id || item.phone || item.name || '';
+  }
+
+  function renderCustomChips() {
+    var box = document.getElementById('hc-custom-chips');
+    if (!box) return;
+    box.innerHTML = selectedCustoms.map(function(c, idx){
+      return '<span class="hc-chip"><span>' + esc(c.name || '指定人员') + '</span>' +
+        '<button type="button" class="hc-chip-x" data-rm-custom="' + idx + '" aria-label="移除">×</button></span>';
+    }).join('');
+  }
+
+  var customChipsEl = document.getElementById('hc-custom-chips');
+  if (customChipsEl) {
+    customChipsEl.addEventListener('click', function(e){
+      var btn = e.target.closest('[data-rm-custom]');
+      if (!btn) return;
+      var idx = parseInt(btn.getAttribute('data-rm-custom'), 10);
+      if (!isNaN(idx) && idx >= 0 && idx < selectedCustoms.length) {
+        selectedCustoms.splice(idx, 1);
+        renderCustomChips();
+      }
+    });
+  }
+
+  var staffSearch = document.getElementById('hc-staff-search');
+  var staffDd = document.getElementById('hc-staff-dropdown');
+  function renderStaffDropdown(query) {
+    if (!staffDd) return;
+    var q = String(query || '').trim().toLowerCase();
+    var chosen = new Set(selectedCustoms.map(customKey));
+    var matches = staffDir.filter(function(p){
+      if (chosen.has(p.open_id)) return false;
+      if (!q) return true;
+      var hay = ((p.name || '') + ' ' + (p.role_label || '') + ' ' + (p.region || '') + ' ' + (p.store_name || '')).toLowerCase();
+      return hay.indexOf(q) >= 0;
+    }).slice(0, 30);
+    if (!matches.length) {
+      staffDd.innerHTML = '<div style="padding:8px 10px;font-size:12.5px;color:#737373">未找到匹配人员</div>';
+    } else {
+      staffDd.innerHTML = matches.map(function(p){
+        var meta = [p.role_label, p.region, p.store_name].filter(Boolean).join(' · ');
+        return '<button type="button" class="hc-picker-opt" data-pick-oid="' + esc(p.open_id) + '" data-pick-name="' + esc(p.name) + '">' +
+          '<span>' + esc(p.name) + '</span><span class="hc-picker-meta">' + esc(meta) + '</span></button>';
+      }).join('');
+    }
+    staffDd.classList.add('is-open');
+  }
+  if (staffSearch && staffDd) {
+    staffSearch.addEventListener('focus', function(){ renderStaffDropdown(staffSearch.value); });
+    staffSearch.addEventListener('input', function(){ renderStaffDropdown(staffSearch.value); });
+    staffDd.addEventListener('click', function(e){
+      var opt = e.target.closest('[data-pick-oid]');
+      if (!opt) return;
+      var oid = opt.getAttribute('data-pick-oid') || '';
+      var nm = opt.getAttribute('data-pick-name') || '';
+      if (oid && !selectedCustoms.some(function(x){ return x.open_id === oid; })) {
+        selectedCustoms.push({ name: nm, open_id: oid });
+        renderCustomChips();
+      }
+      staffSearch.value = '';
+      staffDd.classList.remove('is-open');
+    });
+    document.addEventListener('click', function(e){
+      if (!e.target.closest('.hc-picker-wrap')) staffDd.classList.remove('is-open');
+    });
+  }
+
+  var extAddBtn = document.getElementById('hc-ext-add-btn');
+  if (extAddBtn) {
+    extAddBtn.addEventListener('click', function(){
+      var nmEl = document.getElementById('hc-ext-name');
+      var phEl = document.getElementById('hc-ext-phone');
+      var nm = nmEl ? nmEl.value.trim() : '';
+      var rawPh = phEl ? phEl.value.trim() : '';
+      var digits = rawPh.replace(/\D/g, '');
+      if (digits.length === 13 && digits.slice(0, 2) === '86') digits = digits.slice(2);
+      if (!nm) { toast('error', '请填写姓名'); return; }
+      if (!/^1[3-9]\d{9}$/.test(digits)) { toast('error', '请填写有效的 11 位手机号'); return; }
+      if (!selectedCustoms.some(function(x){ return x.phone === digits; })) {
+        selectedCustoms.push({ name: nm, phone: digits });
+        renderCustomChips();
+      }
+      if (nmEl) nmEl.value = '';
+      if (phEl) phEl.value = '';
+      var fold = document.getElementById('hc-ext-add-fold');
+      if (fold) fold.open = false;
+    });
+  }
+
+  /* ---- 触发条件 / 角色 / 变量栏初始化 ---- */
   var trigSel = document.getElementById('hc-f-trigger');
   if (trigSel) {
     trigSel.innerHTML = (spec.triggers || []).map(function(t){
@@ -1017,7 +1240,15 @@ _PANEL_JS = r"""
     roleBox.innerHTML = (spec.roles || []).map(function(r){
       return '<label class="hc-role-pick"><input type="checkbox" name="hc_role" value="' + esc(r.key) + '"><span>' + esc(r.label) + '</span></label>';
     }).join('');
+    roleBox.addEventListener('change', syncGroupVisibility);
   }
+  function syncGroupVisibility() {
+    var grpWrap = document.getElementById('hc-group-wrap');
+    if (!grpWrap) return;
+    var grpChk = document.querySelector('input[name="hc_role"][value="group"]');
+    grpWrap.style.display = (grpChk && grpChk.checked) ? '' : 'none';
+  }
+
   var varBar = document.getElementById('hc-var-bar');
   if (varBar) {
     varBar.innerHTML = (spec.variables || []).map(function(v){
@@ -1034,6 +1265,7 @@ _PANEL_JS = r"""
       target.value = target.value.slice(0, start) + token + target.value.slice(end);
       target.focus();
       target.selectionStart = target.selectionEnd = start + token.length;
+      tplManuallyEdited = true;
       syncModalPreview();
     });
   }
@@ -1042,7 +1274,7 @@ _PANEL_JS = r"""
     var el = document.getElementById(id);
     if (el) {
       el.addEventListener('focus', function(){ activeInput = el; });
-      el.addEventListener('input', syncModalPreview);
+      el.addEventListener('input', function(){ tplManuallyEdited = true; syncModalPreview(); });
     }
   });
 
@@ -1063,14 +1295,23 @@ _PANEL_JS = r"""
     }
   }
 
+  function applyTriggerDefaultTemplates(tKey) {
+    var t = triggersByKey[tKey] || {};
+    var firstVar = (spec.variables && spec.variables[0] && spec.variables[0].key) || '门店名称';
+    var titleEl = document.getElementById('hc-f-title');
+    var bodyEl = document.getElementById('hc-f-body');
+    var todoEl = document.getElementById('hc-f-todo-summary');
+    if (titleEl) titleEl.value = t.default_title_template || ((spec.name || '业务') + '通知 · {' + firstVar + '}');
+    if (bodyEl) bodyEl.value = t.default_body_template || ('涉及对象：{' + firstVar + '}\n请及时查看处理。');
+    if (todoEl) todoEl.value = t.default_todo_template || ('处理' + (t.label || '业务事项') + '：{' + firstVar + '}');
+  }
+
   function syncTriggerParamUI(rule) {
     var tKey = trigSel ? trigSel.value : '';
     var t = triggersByKey[tKey] || {};
-    var descEl = document.getElementById('hc-trigger-desc');
     var wrap = document.getElementById('hc-param-wrap');
     var lbl = document.getElementById('hc-param-label');
     var inp = document.getElementById('hc-f-param');
-    if (descEl) descEl.textContent = t.desc || '';
     if (!t.param_key) {
       if (wrap) wrap.style.display = 'none';
       return;
@@ -1088,13 +1329,15 @@ _PANEL_JS = r"""
 
   function syncModalPreview() {
     var mode = currentSelectedMode();
-    var notifySec = document.getElementById('hc-notify-tpl-section');
+    var notifyHead = document.getElementById('hc-notify-head-row');
+    var bodyLbl = document.getElementById('hc-body-label');
     var todoSec = document.getElementById('hc-todo-tpl-section');
     var prevNotify = document.getElementById('hc-preview-notify');
     var prevTodo = document.getElementById('hc-preview-todo');
     var showN = (mode === 'notify' || mode === 'both');
     var showT = (mode === 'todo' || mode === 'both');
-    if (notifySec) notifySec.style.display = showN ? 'flex' : 'none';
+    if (notifyHead) notifyHead.style.display = showN ? 'grid' : 'none';
+    if (bodyLbl) bodyLbl.textContent = showN ? '通知正文模板' : '待办说明模板';
     if (todoSec) todoSec.style.display = showT ? 'grid' : 'none';
     if (prevNotify) prevNotify.style.display = showN ? '' : 'none';
     if (prevTodo) prevTodo.style.display = showT ? '' : 'none';
@@ -1105,11 +1348,19 @@ _PANEL_JS = r"""
     var dueVal = document.getElementById('hc-f-todo-due').value || '18:00';
     document.getElementById('hc-preview-title').textContent = '飞书通知：' + renderTpl(titleVal);
     document.getElementById('hc-preview-body').textContent = renderTpl(bodyVal);
-    prevTodo.textContent = '飞书待办：' + renderTpl(todoVal) + '（当日 ' + dueVal + ' 截止 · 来源：' + (spec.name || '') + '）';
+    prevTodo.textContent = '飞书待办：' + renderTpl(todoVal) + '（当日 ' + dueVal + ' 截止）';
     showFormError('');
   }
 
-  if (trigSel) trigSel.addEventListener('change', function(){ syncTriggerParamUI(null); });
+  if (trigSel) {
+    trigSel.addEventListener('change', function(){
+      syncTriggerParamUI(null);
+      if (!tplManuallyEdited) {
+        applyTriggerDefaultTemplates(trigSel.value);
+        syncModalPreview();
+      }
+    });
+  }
   document.querySelectorAll('input[name="hc_delivery_mode"]').forEach(function(rad){
     rad.addEventListener('change', syncModalPreview);
   });
@@ -1118,24 +1369,26 @@ _PANEL_JS = r"""
   function openRuleModal(rule) {
     if (!state.can_edit) return;
     var isNew = !rule;
-    var firstVar = (spec.variables && spec.variables[0] && spec.variables[0].key) || '门店名称';
+    tplManuallyEdited = !isNew;
+    var firstKey = (spec.triggers && spec.triggers[0] && spec.triggers[0].key) || '';
+    var firstTrig = triggersByKey[firstKey] || {};
     var base = rule || {
       id: '',
       name: '',
       enabled: true,
-      trigger_type: (spec.triggers && spec.triggers[0] && spec.triggers[0].key) || '',
+      trigger_type: firstKey,
       trigger_params: {},
       delivery_mode: 'both',
       msg_format: 'card',
       recipient_roles: (spec.roles || []).slice(0, 2).map(function(r){ return r.key; }),
       custom_recipients: [],
       group_target: '',
-      title_template: (spec.name || '系统') + '提醒 · {' + firstVar + '}',
-      body_template: '关注对象：{' + firstVar + '}\n请及时查看并跟进处理。',
-      todo_summary_template: '跟进处理' + (spec.name || '业务') + '事项：{' + firstVar + '}',
+      title_template: firstTrig.default_title_template || '',
+      body_template: firstTrig.default_body_template || '',
+      todo_summary_template: firstTrig.default_todo_template || '',
       todo_due_time: '18:00'
     };
-    document.getElementById('hc-modal-title').textContent = isNew ? '新建通知规则' : ('配置规则：' + base.name);
+    document.getElementById('hc-modal-title').textContent = isNew ? '新建通知规则' : ('编辑规则：' + base.name);
     document.getElementById('hc-f-id').value = base.id || '';
     document.getElementById('hc-f-name').value = base.name || '';
     document.getElementById('hc-f-enabled').value = base.enabled ? '1' : '0';
@@ -1148,20 +1401,37 @@ _PANEL_JS = r"""
     document.querySelectorAll('input[name="hc_role"]').forEach(function(chk){
       chk.checked = rSet.has(chk.value);
     });
-    document.getElementById('hc-f-custom').value = (base.custom_recipients || []).map(function(c){
-      return (c.name ? (c.name + ':' + c.phone) : c.phone);
-    }).join(', ');
+    syncGroupVisibility();
+    selectedCustoms = (base.custom_recipients || []).map(function(c){
+      var out = { name: c.name || '指定人员' };
+      if (c.open_id) out.open_id = c.open_id;
+      if (c.phone) out.phone = c.phone;
+      return out;
+    });
+    renderCustomChips();
+    if (staffSearch) staffSearch.value = '';
+    if (staffDd) staffDd.classList.remove('is-open');
+    var extFold = document.getElementById('hc-ext-add-fold');
+    if (extFold) extFold.open = false;
+    var pvFold = document.getElementById('hc-preview-fold');
+    if (pvFold) pvFold.open = false;
+
     document.getElementById('hc-f-group').value = base.group_target || '';
-    document.getElementById('hc-f-title').value = base.title_template || '';
     document.getElementById('hc-f-format').value = base.msg_format || 'card';
-    document.getElementById('hc-f-body').value = base.body_template || '';
-    document.getElementById('hc-f-todo-summary').value = base.todo_summary_template || '';
+    if (isNew && !base.body_template) {
+      applyTriggerDefaultTemplates(base.trigger_type);
+    } else {
+      document.getElementById('hc-f-title').value = base.title_template || '';
+      document.getElementById('hc-f-body').value = base.body_template || '';
+      document.getElementById('hc-f-todo-summary').value = base.todo_summary_template || '';
+    }
     document.getElementById('hc-f-todo-due').value = base.todo_due_time || '18:00';
     syncModalPreview();
     ruleModal.classList.add('is-open');
+    syncBodyScrollLock();
   }
 
-  function closeRuleModal() { ruleModal.classList.remove('is-open'); }
+  function closeRuleModal() { ruleModal.classList.remove('is-open'); syncBodyScrollLock(); }
   document.getElementById('hc-modal-close').addEventListener('click', closeRuleModal);
   document.getElementById('hc-modal-cancel').addEventListener('click', closeRuleModal);
   ruleModal.addEventListener('click', function(e){ if (e.target === ruleModal) closeRuleModal(); });
@@ -1178,10 +1448,11 @@ _PANEL_JS = r"""
     if (pt) pt.style.display = showT ? '' : 'none';
     document.getElementById('hc-pv-notify-title').textContent = '飞书通知：' + renderTpl(rule.title_template || '');
     document.getElementById('hc-pv-notify-body').textContent = renderTpl(rule.body_template || '');
-    pt.textContent = '飞书待办：' + renderTpl(rule.todo_summary_template || '') + '（当日 ' + (rule.todo_due_time || '18:00') + ' 截止 · 来源：' + (spec.name || '') + '）';
+    pt.textContent = '飞书待办：' + renderTpl(rule.todo_summary_template || '') + '（当日 ' + (rule.todo_due_time || '18:00') + ' 截止）';
     previewModal.classList.add('is-open');
+    syncBodyScrollLock();
   }
-  function closePreviewModal() { previewModal.classList.remove('is-open'); }
+  function closePreviewModal() { previewModal.classList.remove('is-open'); syncBodyScrollLock(); }
   document.getElementById('hc-pv-close').addEventListener('click', closePreviewModal);
   document.getElementById('hc-pv-ok').addEventListener('click', closePreviewModal);
   previewModal.addEventListener('click', function(e){ if (e.target === previewModal) closePreviewModal(); });
@@ -1194,10 +1465,12 @@ _PANEL_JS = r"""
     document.getElementById('hc-cf-ok').textContent = okText || '确认执行';
     pendingConfirmAction = onConfirm;
     confirmModal.classList.add('is-open');
+    syncBodyScrollLock();
   }
   function closeConfirmModal() {
     confirmModal.classList.remove('is-open');
     pendingConfirmAction = null;
+    syncBodyScrollLock();
   }
   document.getElementById('hc-cf-close').addEventListener('click', closeConfirmModal);
   document.getElementById('hc-cf-cancel').addEventListener('click', closeConfirmModal);
@@ -1230,8 +1503,8 @@ _PANEL_JS = r"""
       delivery_mode: currentSelectedMode(),
       msg_format: document.getElementById('hc-f-format').value,
       recipient_roles: roles,
-      custom_recipients: document.getElementById('hc-f-custom').value,
-      group_target: document.getElementById('hc-f-group').value.trim(),
+      custom_recipients: selectedCustoms,
+      group_target: roles.indexOf('group') >= 0 ? document.getElementById('hc-f-group').value.trim() : '',
       title_template: document.getElementById('hc-f-title').value.trim(),
       body_template: document.getElementById('hc-f-body').value.trim(),
       todo_summary_template: document.getElementById('hc-f-todo-summary').value.trim(),
@@ -1247,6 +1520,7 @@ _PANEL_JS = r"""
     try {
       var resp = await fetch("/api/notifications/rules", {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
@@ -1257,23 +1531,58 @@ _PANEL_JS = r"""
       renderRules();
       renderAudit(state.audit);
       closeRuleModal();
-      toast('success', '通知规则与模板已保存');
+      toast('success', '通知配置已保存');
     } catch (err) {
       showFormError(err.message || '保存失败');
       toast('error', err.message || '保存失败');
     }
   });
 
+  /* ---- 测试发送弹窗：按姓名搜索/选择测试接收人 ---- */
   var testModal = document.getElementById('hc-test-modal');
   var testModeSel = document.getElementById('hc-test-mode');
+  var testSearchInp = document.getElementById('hc-test-staff-search');
+  var testStaffSel = document.getElementById('hc-test-staff-select');
+
+  function populateTestStaffSelect(filterText, preferName) {
+    if (!testStaffSel) return;
+    var q = String(filterText || '').trim().toLowerCase();
+    var prevVal = testStaffSel.value;
+    var items = staffDir.filter(function(p){
+      if (!q) return true;
+      var hay = ((p.name || '') + ' ' + (p.role_label || '') + ' ' + (p.region || '') + ' ' + (p.store_name || '')).toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+    if (!items.length) {
+      testStaffSel.innerHTML = '<option value="">通讯录暂无可选人员（请展开下方输入手机号）</option>';
+      return;
+    }
+    testStaffSel.innerHTML = '<option value="">请选择测试接收人</option>' + items.map(function(p){
+      var meta = [p.role_label, p.region || p.store_name].filter(Boolean).join(' · ');
+      var lbl = meta ? (p.name + '（' + meta + '）') : p.name;
+      return '<option value="' + esc(p.open_id) + '" data-name="' + esc(p.name) + '">' + esc(lbl) + '</option>';
+    }).join('');
+    if (preferName) {
+      var hit = items.find(function(p){ return p.name === preferName; });
+      if (hit) { testStaffSel.value = hit.open_id; return; }
+    }
+    if (prevVal && items.some(function(p){ return p.open_id === prevVal; })) {
+      testStaffSel.value = prevVal;
+    }
+  }
+  if (testSearchInp) {
+    testSearchInp.addEventListener('input', function(){ populateTestStaffSelect(testSearchInp.value, ''); });
+  }
+
   function syncTestModeUI() {
     var isReal = testModeSel.value === 'real';
-    document.getElementById('hc-test-phone-wrap').style.display = isReal ? '' : 'none';
+    var wrap = document.getElementById('hc-test-target-wrap');
+    if (wrap) wrap.style.display = isReal ? 'flex' : 'none';
     var errEl = document.getElementById('hc-test-error');
     if (errEl) errEl.style.display = 'none';
   }
   testModeSel.addEventListener('change', syncTestModeUI);
-  function closeTestModal() { testModal.classList.remove('is-open'); }
+  function closeTestModal() { testModal.classList.remove('is-open'); syncBodyScrollLock(); }
   document.getElementById('hc-test-close').addEventListener('click', closeTestModal);
   document.getElementById('hc-test-cancel').addEventListener('click', closeTestModal);
   testModal.addEventListener('click', function(e){ if (e.target === testModal) closeTestModal(); });
@@ -1282,14 +1591,21 @@ _PANEL_JS = r"""
     e.preventDefault();
     var rid = document.getElementById('hc-test-rule-id').value;
     var isDry = testModeSel.value !== 'real';
+    var extFold = document.getElementById('hc-test-ext-fold');
     var phoneInput = document.getElementById('hc-test-phone');
-    var phone = phoneInput ? phoneInput.value.trim() : '';
+    var rawPhone = phoneInput ? phoneInput.value.trim() : '';
+    var digits = rawPhone.replace(/\D/g, '');
+    if (digits.length === 13 && digits.slice(0, 2) === '86') digits = digits.slice(2);
+
+    var useExtPhone = Boolean(extFold && extFold.open && digits);
+    var selOid = (!useExtPhone && testStaffSel) ? testStaffSel.value : '';
+    var selOpt = (!useExtPhone && testStaffSel && testStaffSel.selectedOptions && testStaffSel.selectedOptions[0]) ? testStaffSel.selectedOptions[0] : null;
+    var selName = selOpt ? (selOpt.getAttribute('data-name') || '') : '';
+
     var errBox = document.getElementById('hc-test-error');
     var resBox = document.getElementById('hc-test-result');
-    var digits = phone.replace(/\D/g, '');
-    if (digits.length === 13 && digits.slice(0, 2) === '86') digits = digits.slice(2);
-    if (!isDry && !/^1[3-9]\d{9}$/.test(digits)) {
-      var msg = '真实测试发送必须填写有效的 11 位测试接收手机号（仅发测试人，严禁群发）';
+    if (!isDry && !selOid && !/^1[3-9]\d{9}$/.test(digits)) {
+      var msg = '请选择一位测试接收人，或展开填写有效的 11 位外部测试手机号';
       if (errBox) { errBox.textContent = msg; errBox.style.display = ''; }
       toast('error', msg);
       return;
@@ -1298,8 +1614,15 @@ _PANEL_JS = r"""
     try {
       var resp = await fetch("/api/notifications/test", {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rule_id: rid, dry_run: isDry, test_phone: digits })
+        body: JSON.stringify({
+          rule_id: rid,
+          dry_run: isDry,
+          test_open_id: selOid,
+          recipient_name: selName,
+          test_phone: selOid ? '' : digits
+        })
       });
       var data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || '测试未成功');
@@ -1316,7 +1639,7 @@ _PANEL_JS = r"""
 
   async function refreshLogsAndKpis() {
     try {
-      var r = await fetch("/api/notifications/config");
+      var r = await fetch("/api/notifications/config", { credentials: 'same-origin' });
       if (!r.ok) return;
       var cfg = await r.json();
       if (!cfg || !cfg.ok) return;
@@ -1343,13 +1666,13 @@ _PANEL_JS = r"""
           return '<tr>' +
             '<td data-label="发送时间">' + esc(it.created_at || '—') + '</td>' +
             '<td data-label="触发场景" data-card-title>' + esc(it.scene || '—') + '</td>' +
-            '<td data-label="发送形式"><span class="hc-tag ' + chCls + '">' + ch + '</span></td>' +
+            '<td data-label="发送方式"><span class="hc-tag ' + chCls + '">' + ch + '</span></td>' +
             '<td data-label="接收对象">' + esc(it.recipient_name || '—') + '</td>' +
             '<td data-label="标题摘要">' + esc(it.title || '—') + '</td>' +
             '<td data-label="状态"><span class="hc-tag ' + stCls + '">' + esc(stLbl) + '</span></td>' +
             '</tr>';
         }).join('');
-        box.innerHTML = '<div class="ant-table-wrap"><table class="ant-table"><thead><tr><th>发送时间</th><th>触发场景</th><th>发送形式</th><th>接收对象</th><th>标题摘要</th><th>状态</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+        box.innerHTML = '<div class="ant-table-wrap"><table class="ant-table"><thead><tr><th>发送时间</th><th>触发场景</th><th>发送方式</th><th>接收对象</th><th>标题摘要</th><th>状态</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
       }
     } catch (_e) {}
   }
@@ -1358,6 +1681,7 @@ _PANEL_JS = r"""
     try {
       var resp = await fetch("/api/notifications/rules/" + encodeURIComponent(rule.id) + "/toggle", {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: !rule.enabled })
       });
@@ -1377,6 +1701,7 @@ _PANEL_JS = r"""
     try {
       var resp2 = await fetch("/api/notifications/rules/" + encodeURIComponent(rule.id) + "/delete", {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' }
       });
       var data2 = await resp2.json();
@@ -1404,15 +1729,18 @@ _PANEL_JS = r"""
       openRuleModal(rule);
     } else if (act === 'test') {
       document.getElementById('hc-test-rule-id').value = rule.id;
-      document.getElementById('hc-test-title').textContent = '测试规则：' + rule.name;
+      document.getElementById('hc-test-title').textContent = '测试发送：' + rule.name;
       document.getElementById('hc-test-result').style.display = 'none';
       document.getElementById('hc-test-error').style.display = 'none';
+      if (testSearchInp) testSearchInp.value = '';
+      var extFold = document.getElementById('hc-test-ext-fold');
+      if (extFold) extFold.open = (staffDir.length === 0);
       var phoneInp = document.getElementById('hc-test-phone');
-      if (phoneInp && !phoneInp.value && state.default_test_phone) {
-        phoneInp.value = state.default_test_phone;
-      }
+      if (phoneInp) phoneInp.value = '';
+      populateTestStaffSelect('', state.current_actor_name || '');
       syncTestModeUI();
       testModal.classList.add('is-open');
+      syncBodyScrollLock();
     } else if (act === 'toggle') {
       if (rule.enabled) {
         openConfirmModal(
@@ -1481,6 +1809,17 @@ def register_flask_notify_routes(
             return _clean_test_phone(getattr(sess, "name", ""))
         return ""
 
+    def _resolve_actor_display() -> str:
+        sess = getattr(g, "mhero_session", None)
+        if sess is not None and getattr(sess, "via", "") == "session":
+            disp = str(getattr(sess, "display", "") or "").strip()
+            nm = str(getattr(sess, "name", "") or "").strip()
+            cand = disp or nm
+            if cand:
+                return resolve_display_name(cand, phone=nm if _MOBILE_RE.match(normalize_mobile(nm)) else "")
+        raw = str(actor_fn() or "").strip()
+        return resolve_display_name(raw) if raw else "管理员"
+
     @app.get("/notifications")
     def heroclaw_notifications_page():
         extra_html = ""
@@ -1493,6 +1832,7 @@ def register_flask_notify_routes(
             store,
             can_edit=bool(can_edit_fn()),
             default_test_phone=_resolve_default_phone(),
+            current_actor_name=_resolve_actor_display(),
             extra_top_html=extra_html,
         )
         return render_page(panel_html)
@@ -1509,28 +1849,29 @@ def register_flask_notify_routes(
                 store,
                 can_edit=bool(can_edit_fn()),
                 default_test_phone=_resolve_default_phone(),
+                current_actor_name=_resolve_actor_display(),
             )
         )
 
     @app.post("/api/notifications/rules")
     def heroclaw_notifications_save_rule_api():
         payload = request.get_json(silent=True) or {}
-        status, body = handle_save_rule(store, payload, can_edit=bool(can_edit_fn()), actor=actor_fn())
+        status, body = handle_save_rule(store, payload, can_edit=bool(can_edit_fn()), actor=_resolve_actor_display())
         return _safe_json_resp(body, status)
 
     @app.post("/api/notifications/rules/<rule_id>/toggle")
     def heroclaw_notifications_toggle_rule_api(rule_id: str):
         payload = request.get_json(silent=True)
-        status, body = handle_toggle_rule(store, rule_id, payload, can_edit=bool(can_edit_fn()), actor=actor_fn())
+        status, body = handle_toggle_rule(store, rule_id, payload, can_edit=bool(can_edit_fn()), actor=_resolve_actor_display())
         return _safe_json_resp(body, status)
 
     @app.post("/api/notifications/rules/<rule_id>/delete")
     def heroclaw_notifications_delete_rule_api(rule_id: str):
-        status, body = handle_delete_rule(store, rule_id, can_edit=bool(can_edit_fn()), actor=actor_fn())
+        status, body = handle_delete_rule(store, rule_id, can_edit=bool(can_edit_fn()), actor=_resolve_actor_display())
         return _safe_json_resp(body, status)
 
     @app.post("/api/notifications/test")
     def heroclaw_notifications_test_api():
         payload = request.get_json(silent=True) or {}
-        status, body = handle_test_rule(store, payload, can_edit=bool(can_edit_fn()), actor=actor_fn())
+        status, body = handle_test_rule(store, payload, can_edit=bool(can_edit_fn()), actor=_resolve_actor_display())
         return _safe_json_resp(body, status)

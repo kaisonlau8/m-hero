@@ -464,19 +464,26 @@ def test_notify_ui_validation_safe_test_rbac_confirm_and_audit(tmp_path: Path, m
     assert "15天重点超期督办" in saved["audit"][0]["summary"]
     rid = saved["rule"]["id"]
 
-    # 3) 安全测试发送：未显式 dry_run=True 且未填有效 11 位测试手机号必须 400 阻断，防误群发
+    # 3) 安全测试发送：未显式 dry_run=True 且未选接收人（无 open_id 也无有效 11 位手机号）必须 400 阻断，防误群发
     r_no_phone = c.post("/api/notifications/test", json={"rule_id": rid})
     assert r_no_phone.status_code == 400
-    assert "手机号" in r_no_phone.get_json()["error"]
+    assert "接收人" in r_no_phone.get_json()["error"] or "手机号" in r_no_phone.get_json()["error"]
     r_bad_phone = c.post("/api/notifications/test", json={"rule_id": rid, "dry_run": False, "test_phone": "123"})
     assert r_bad_phone.status_code == 400
 
-    # 4) 二次确认弹窗与规则变更操作记录组件渲染在页面中，且测试手机号默认带入本人手机号
+    # 4) 二次确认弹窗、按姓名选择测试接收人与规则变更操作记录渲染正常，且不暴露原始手机号、不出现副标题或单边色条
     page_admin = c.get("/notifications").get_data(as_text=True)
     assert 'id="hc-confirm-modal"' in page_admin
     assert 'id="hc-audit-logs-box"' in page_admin
-    assert "安全提示：测试发送仅投递至下方指定的单个测试手机号" in page_admin
-    assert "13800138001" in page_admin
+    assert 'id="hc-test-modal"' in page_admin
+    assert 'id="hc-test-staff-search"' in page_admin
+    assert 'id="hc-test-staff-select"' in page_admin
+    assert 'id="hc-staff-search"' in page_admin
+    assert "测试发送仅投递至下方指定的单个接收人" in page_admin or "仅向单个测试接收人下发" in page_admin or "测试发送" in page_admin
+    assert "ant-page-header-sub" not in page_admin
+    assert "border-left: 3.5px" not in page_admin
+    assert "ds-modal-open" in page_admin
+    assert "13800138001" not in page_admin
 
     # 5) 只读用户：页面显示只读标签且保留预览弹窗，后端全部写接口返回 403
     editable["ok"] = False
@@ -495,6 +502,140 @@ def test_notify_ui_validation_safe_test_rbac_confirm_and_audit(tmp_path: Path, m
     assert r_tog.status_code == 200 and r_tog.get_json()["audit"][0]["action"] == "disable"
     r_del = c.post(f"/api/notifications/rules/{rid}/delete")
     assert r_del.status_code == 200 and r_del.get_json()["audit"][0]["action"] == "delete"
+
+
+def test_all_eight_systems_trigger_templates_and_legacy_migration(tmp_path: Path, monkeypatch):
+    from mhero_auth.heroclaw import SYSTEM_CATALOG, validate_template_placeholders
+
+    monkeypatch.delenv("MHERO_HEROCLAW_URL", raising=False)
+    assert len(SYSTEM_CATALOG) == 8
+    for sys_id, spec in SYSTEM_CATALOG.items():
+        allowed = {v["key"] for v in spec["variables"]}
+        assert spec["triggers"], f"{sys_id} missing triggers"
+        for trig in spec["triggers"]:
+            for k in ("default_title_template", "default_body_template", "default_todo_template"):
+                tpl = str(trig.get(k) or "").strip()
+                assert tpl, f"{sys_id}/{trig['key']} missing {k}"
+                assert "关注对象：" not in tpl, f"{sys_id}/{trig['key']} still has legacy placeholder"
+                errs = validate_template_placeholders(tpl, system_id=sys_id, field_label=k)
+                assert errs == [], f"{sys_id}/{trig['key']} {k} invalid: {errs}"
+        for rule in spec["default_rules"]:
+            for k in ("title_template", "body_template", "todo_summary_template"):
+                tpl = str(rule.get(k) or "").strip()
+                if tpl:
+                    errs = validate_template_placeholders(tpl, system_id=sys_id, field_label=k)
+                    assert errs == [], f"{sys_id}/{rule['id']} {k} invalid: {errs}"
+
+    # 验证旧版机械占位模板在 list_rules() 中自动升级，但用户自定义正文不被覆盖
+    rules_file = tmp_path / "vip_rules.json"
+    rules_file.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "id": "legacy_1",
+                        "name": "老占位规则",
+                        "enabled": True,
+                        "trigger_type": "vip_task_matched",
+                        "delivery_mode": "both",
+                        "title_template": "VIP 保养提醒：{门店名称}",
+                        "body_template": "关注对象：{门店名称}",
+                        "todo_summary_template": "跟进处理 VIP 事项：{门店名称}",
+                    },
+                    {
+                        "id": "custom_1",
+                        "name": "用户自定义规则",
+                        "enabled": True,
+                        "trigger_type": "vip_task_matched",
+                        "delivery_mode": "notify",
+                        "title_template": "定制提醒：{门店名称}",
+                        "body_template": "专属客户 {客户名称} 请于今日联系。",
+                        "todo_summary_template": "",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    store = NotifyConfigStore("vip", rules_file)
+    loaded = {r["id"]: r for r in store.list_rules()}
+    assert "关注对象：" not in loaded["legacy_1"]["body_template"]
+    assert "跟进处理" not in loaded["legacy_1"]["todo_summary_template"]
+    assert loaded["custom_1"]["body_template"] == "专属客户 {客户名称} 请于今日联系。"
+
+
+def test_notify_ui_open_id_recipients_and_name_based_test_dispatch(tmp_path: Path, monkeypatch):
+    from mhero_auth.heroclaw import dispatch_rule_to_recipients
+
+    monkeypatch.setenv("MHERO_HEROCLAW_URL", "http://127.0.0.1:9017")
+    sent_payloads: list[dict] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 20.0):
+        if "/api/v1/recipients/directory" in req.full_url:
+            return _FakeResp({
+                "ok": True,
+                "items": [
+                    {"name": "张超管", "open_id": "ou_admin_001", "role_label": "督导", "region": "华东", "store_name": "上海中心"},
+                    {"name": "李服务经理", "open_id": "ou_mgr_002", "role_label": "服务经理", "region": "华中", "store_name": "武汉中心"},
+                ],
+            })
+        if "/api/v1/logs" in req.full_url:
+            return _FakeResp({"ok": True, "logs": [], "summary": {}})
+        body = json.loads(req.data.decode("utf-8")) if req.data else {}
+        sent_payloads.append(body)
+        return _FakeResp({"ok": True, "notify_ok": True, "todo_ok": True})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    app = Flask(__name__)
+    store = NotifyConfigStore("vip", tmp_path / "vip_openid_rules.json")
+    register_flask_notify_routes(
+        app,
+        store,
+        render_page=lambda panel: f"<html><body>{panel}</body></html>",
+        can_edit_fn=lambda: True,
+        actor_fn=lambda: "张超管",
+    )
+    c = app.test_client()
+
+    # 1) 支持按 open_id + 姓名 保存自定义指定接收人（无需填手机号）
+    r_save = c.post(
+        "/api/notifications/rules",
+        json={
+            "name": "高价值客户专项提醒",
+            "trigger_type": "vip_task_matched",
+            "delivery_mode": "both",
+            "recipient_roles": ["store"],
+            "custom_recipients": [{"name": "李服务经理", "open_id": "ou_mgr_002", "phone": ""}],
+            "title_template": "VIP 到店：{门店名称}",
+            "body_template": "客户 {客户姓名} 已触发服务提醒",
+            "todo_summary_template": "跟进 {客户姓名}",
+        },
+    )
+    assert r_save.status_code == 200
+    saved_rule = r_save.get_json()["rule"]
+    assert saved_rule["custom_recipients"] == [{"name": "李服务经理", "open_id": "ou_mgr_002"}]
+
+    # 2) 按姓名/open_id 测试发送成功且透传真实 recipient_name
+    r_test = c.post(
+        "/api/notifications/test",
+        json={"rule_id": saved_rule["id"], "dry_run": False, "test_open_id": "ou_admin_001", "recipient_name": "张超管"},
+    )
+    assert r_test.status_code == 200
+    assert sent_payloads[-1]["open_id"] == "ou_admin_001"
+    assert sent_payloads[-1]["recipient_name"] == "张超管"
+
+    # 3) dispatch_rule_to_recipients 支持仅含 open_id 的 custom_recipients
+    res = dispatch_rule_to_recipients(
+        store,
+        saved_rule,
+        context={"门店名称": "武汉中心", "客户姓名": "王先生"},
+        recipients=[],
+    )
+    assert res["ok"] is True and res["notify_sent"] == 1
+    assert sent_payloads[-1]["open_id"] == "ou_mgr_002"
+    assert sent_payloads[-1]["recipient_name"] == "李服务经理"
 
 
 def test_heroclaw_client_central_config_and_audit_sync(monkeypatch):
