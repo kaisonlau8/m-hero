@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import datetime
 import re
 from typing import Any, Iterable
 
@@ -26,14 +27,36 @@ _PHONE_RE = re.compile(
 _EXPLICIT_ID_CARD_RE = re.compile(r"^\d{17}[\dXx]$")
 _MASKED_ID_CARD_RE = re.compile(r"^\d{6}\*{6,8}\d{3}[\dXx]$")
 
-# 自由文本中的 18 位居民身份证号（含 18/19/20 世纪合法出生年月日校验，防误伤 17 位 VIN 与普通长流水号）
+# 自由文本中的 18 位居民身份证号候选（再经 GB/T 2260 省级码 + 真实公历日期 + 1900..2029 年份校验）
 _ID_CARD_TEXT_RE = re.compile(
     r"(?<![0-9A-Za-z])"
     r"([1-9]\d{5})"
-    r"((?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))"
+    r"((?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))"
     r"(\d{3}[\dXx])"
     r"(?![0-9A-Za-z])"
 )
+
+_VALID_PROVINCE_CODES = frozenset({
+    "11", "12", "13", "14", "15",
+    "21", "22", "23",
+    "31", "32", "33", "34", "35", "36", "37",
+    "41", "42", "43", "44", "45", "46",
+    "50", "51", "52", "53", "54",
+    "61", "62", "63", "64", "65",
+    "71", "81", "82", "83",
+})
+
+_ENTITY_ID_OR_LINK_KEYS = frozenset({
+    "owner_id",
+    "user_id",
+    "customer_id",
+    "record_key",
+    "owner_url",
+    "vehicle_url",
+    "cohort_url",
+})
+
+_OWNERS_PATH_18_RE = re.compile(r"/owners/\d{18}(?:[/?#]|$)")
 
 _ID_CARD_KEY_TOKENS = (
     "id_card",
@@ -108,6 +131,22 @@ def mask_id_card(value: Any) -> str:
     return mask_sensitive_text(raw)
 
 
+def _mask_id_card_text_match(match: re.Match[str]) -> str:
+    """对自由文本中的 18 位身份证号候选执行省级区划码、公历日期及年份区间校验。"""
+    area = match.group(1)
+    if area[:2] not in _VALID_PROVINCE_CODES:
+        return match.group(0)
+    birth = match.group(2)
+    year = int(birth[:4])
+    if not (1900 <= year <= 2029):
+        return match.group(0)
+    try:
+        datetime.date(year, int(birth[4:6]), int(birth[6:8]))
+    except ValueError:
+        return match.group(0)
+    return f"{area}********{match.group(3)}"
+
+
 def mask_sensitive_text(value: Any) -> str:
     """对任意自由文本仅脱敏 18 位居民身份证号与 11 位中国大陆手机号，其余所有内容 100% 保持原样。"""
     if value is None:
@@ -115,7 +154,7 @@ def mask_sensitive_text(value: Any) -> str:
     text = str(value)
     if not text:
         return ""
-    text = _ID_CARD_TEXT_RE.sub(r"\1********\3", text)
+    text = _ID_CARD_TEXT_RE.sub(_mask_id_card_text_match, text)
     text = _PHONE_RE.sub(r"\1****\2", text)
     return text
 
@@ -136,8 +175,13 @@ def _mask_obj_inner(obj: Any, skip_set: set[str]) -> Any:
             if ks in skip_set:
                 out[k] = v
             elif isinstance(v, str):
-                if _is_url_key(ks) and v.startswith(("http://", "https://", "/")):
-                    out[k] = mask_sensitive_text(v) if (_PHONE_RE.search(v) or _ID_CARD_TEXT_RE.search(v)) else v
+                if ks.lower() in _ENTITY_ID_OR_LINK_KEYS:
+                    out[k] = _PHONE_RE.sub(r"\1****\2", v) if _PHONE_RE.search(v) else v
+                elif _is_url_key(ks) and v.startswith(("http://", "https://", "/")):
+                    if _OWNERS_PATH_18_RE.search(v):
+                        out[k] = _PHONE_RE.sub(r"\1****\2", v) if _PHONE_RE.search(v) else v
+                    else:
+                        out[k] = mask_sensitive_text(v) if (_PHONE_RE.search(v) or _ID_CARD_TEXT_RE.search(v)) else v
                 elif _is_id_card_key(ks):
                     out[k] = mask_id_card(v)
                 elif _is_phone_key(ks):

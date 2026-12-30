@@ -147,3 +147,58 @@ def test_notify_ui_masks_external_phone_and_restores_on_edit(tmp_path, monkeypat
     assert status == 200 and body["ok"] is True
     stored = store.get_rule(rule["id"])
     assert stored["custom_recipients"] == [{"name": "王外部", "phone": "13812345678"}]
+
+
+def test_id_card_text_boundary_validation_and_entity_keys_protection():
+    # 1) 真实/合法 18 位身份证号（合法省级码 + 合法公历日期 + 1900..2029 年份）正常脱敏
+    assert mask_sensitive_text("证件：42010119900101123X") == "证件：420101********123X"
+    assert mask_sensitive_text("闰年：110105200002291234") == "闰年：110105********1234"
+    assert mask_sensitive_text("新生儿：810000202912310019") == "新生儿：810000********0019"
+
+    # 2) DMS 18 位客户编号 / 非法省级码 / 未来年份 (>=2030) / 非法公历日期在自由文本中绝不被误伤
+    dms_bad_prov = "190101199001011234"   # 19 不是中国合法省级代码
+    dms_bad_prov2 = "720101199001011234"  # 72 不是中国合法省级代码
+    dms_future_yr = "420101203501011234"  # 年份 2035 >= 2030
+    dms_bad_date = "420101199902291234"   # 1999 年非闰年无 2 月 29 日
+    dms_bad_date2 = "420101202004311234"  # 4 月无 31 日
+    for cid in (dms_bad_prov, dms_bad_prov2, dms_future_yr, dms_bad_date, dms_bad_date2):
+        assert mask_sensitive_text(f"客户编号：{cid}") == f"客户编号：{cid}"
+        assert mask_sensitive_text(f"/segments/owners/{cid}") == f"/segments/owners/{cid}"
+
+    # 3) 明确身份证列 mask_id_card 仍对全部 18 位 ^\d{17}[\dXx]$ 执行脱敏
+    assert mask_id_card(dms_bad_prov) == "190101********1234"
+    assert mask_id_card(dms_future_yr) == "420101********1234"
+
+    # 4) mask_sensitive_obj 中实体主键与档案链接键绝不被 18 位身份证正则误伤（即使数字形态酷似身份证），
+    #    但若其中包含真实 11 位手机号仍会脱敏
+    lookalike_id = "420101199001011234"
+    payload = {
+        "owner_id": lookalike_id,
+        "user_id": lookalike_id,
+        "customer_id": lookalike_id,
+        "record_key": lookalike_id,
+        "owner_url": f"https://sso-after-sales.m-hero.com/segments/owners/{lookalike_id}",
+        "vehicle_url": f"https://sso-after-sales.m-hero.com/segments/vehicles/LDP917TEST0000001",
+        "cohort_url": f"https://sso-after-sales.m-hero.com/segments/cohorts?id={lookalike_id}",
+        "detail_url": f"https://sso-after-sales.m-hero.com/segments/owners/{lookalike_id}",
+        "owner_id_phone": "13812345678",
+        "record_key_phone": "13812345678",
+        "id_card": lookalike_id,
+        "remark": f"证件 {lookalike_id}，电话 13812345678",
+    }
+    res = mask_sensitive_obj(payload)
+    assert res["owner_id"] == lookalike_id
+    assert res["user_id"] == lookalike_id
+    assert res["customer_id"] == lookalike_id
+    assert res["record_key"] == lookalike_id
+    assert res["owner_url"] == f"https://sso-after-sales.m-hero.com/segments/owners/{lookalike_id}"
+    assert res["vehicle_url"] == payload["vehicle_url"]
+    assert res["cohort_url"] == f"https://sso-after-sales.m-hero.com/segments/cohorts?id={lookalike_id}"
+    assert res["detail_url"] == f"https://sso-after-sales.m-hero.com/segments/owners/{lookalike_id}"
+    assert res["id_card"] == "420101********1234"
+    assert res["remark"] == "证件 420101********1234，电话 138****5678"
+    # 实体键若本身为 11 位手机号仍脱敏
+    assert mask_sensitive_obj({"owner_id": "13812345678", "record_key": "13987654321"}) == {
+        "owner_id": "138****5678",
+        "record_key": "139****4321",
+    }
