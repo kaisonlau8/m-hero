@@ -649,11 +649,11 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
     },
     "cleaner": {
         "id": "cleaner",
-        "name": "超时机器人统计",
+        "name": "企业微信管理",
         "local_url": "http://127.0.0.1:5001",
         "gateway_prefix": "/timeout",
         "manage_path": "/notifications",
-        "description": "客户群覆盖与响应周报推送、新增群未配机器人提醒与超时频发督办",
+        "description": "企业微信客户群管理、客户群归属、拉群覆盖周报与超时响应督办",
         "roles": [
             {"key": "group", "label": "目标飞书群组"},
             {"key": "supervisor", "label": "区域服务督导"},
@@ -1024,7 +1024,7 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
         "local_url": "http://127.0.0.1:9016",
         "gateway_prefix": "/segments",
         "manage_path": "/notifications",
-        "description": "客户群门店归属认领提醒、待归并门店提醒与分群变更通知",
+        "description": "在网门店名录、门店关联与门店用户分群变更通知",
         "roles": [
             {"key": "supervisor", "label": "区域服务督导"},
             {"key": "admin", "label": "系统管理员"},
@@ -1043,25 +1043,25 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "default_body_template": (
                     "**待指派客户群**：{待归属群数} 个\n"
                     "**示例群名**：{示例群名称}\n"
-                    "请前往门店与用户分群完成客户群的门店归属指派。"
+                    "请前往企业微信管理完成客户群的门店归属指派。"
                 ),
                 "default_todo_template": "指派未归属门店客户群（共{待归属群数}个）",
             },
             {
                 "key": "unmapped_store_detected",
-                "label": "出现新增待归并原始门店名称",
+                "label": "出现新增待关联原始门店名称",
                 "desc": "导入或同步后存在尚未关联至在网标准门店的门店名称时触发",
                 "param_key": "threshold",
-                "param_label": "待归并条数阈值",
+                "param_label": "待关联条数阈值",
                 "param_type": "number",
                 "param_default": 1,
-                "default_title_template": "待归并门店名称确认提醒（{待归并数} 条）",
+                "default_title_template": "待关联门店名称确认提醒（{待归并数} 条）",
                 "default_body_template": (
-                    "**待归并数量**：{待归并数} 条\n"
+                    "**待关联数量**：{待归并数} 条\n"
                     "**示例名称**：{示例门店名称}\n"
-                    "请前往门店与用户分群确认与在网标准门店的对应关系。"
+                    "请前往门店与用户分群「门店关联」确认与在网标准门店的对应关系。"
                 ),
-                "default_todo_template": "确认待归并门店名称（共{待归并数}条）",
+                "default_todo_template": "确认待关联门店名称（共{待归并数}条）",
             },
             {
                 "key": "segment_updated",
@@ -1105,14 +1105,14 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "body_template": (
                     "**待指派客户群**：{待归属群数} 个\n"
                     "**示例群名**：{示例群名称}\n"
-                    "请前往门店与用户分群完成客户群的门店归属指派。"
+                    "请前往企业微信管理完成客户群的门店归属指派。"
                 ),
                 "todo_summary_template": "指派未归属门店客户群（共{待归属群数}个）",
                 "todo_due_time": "18:00",
             },
             {
                 "id": "groups_unmapped_store_alert",
-                "name": "新增待归并门店记录提醒",
+                "name": "新增待关联门店记录提醒",
                 "enabled": True,
                 "is_builtin": True,
                 "trigger_type": "unmapped_store_detected",
@@ -1122,13 +1122,13 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
                 "recipient_roles": ["admin"],
                 "custom_recipients": [],
                 "group_target": "",
-                "title_template": "待归并门店名称确认提醒（{待归并数} 条）",
+                "title_template": "待关联门店名称确认提醒（{待归并数} 条）",
                 "body_template": (
-                    "**待归并数量**：{待归并数} 条\n"
+                    "**待关联数量**：{待归并数} 条\n"
                     "**示例名称**：{示例门店名称}\n"
-                    "请前往门店与用户分群确认与在网标准门店的对应关系。"
+                    "请前往门店与用户分群「门店关联」确认与在网标准门店的对应关系。"
                 ),
-                "todo_summary_template": "确认待归并门店名称（共{待归并数}条）",
+                "todo_summary_template": "确认待关联门店名称（共{待归并数}条）",
                 "todo_due_time": "18:00",
             },
         ],
@@ -1159,6 +1159,7 @@ def normalize_system_id(raw: Any, origin_name: Any = "") -> str:
         "store-timeout-cleaner": "cleaner",
         "timeout": "cleaner",
         "超时机器人统计": "cleaner",
+        "企业微信管理": "cleaner",
         "nss": "nss",
         "nss_questionnaire_reminder": "nss",
         "nss 问卷提醒": "nss",
