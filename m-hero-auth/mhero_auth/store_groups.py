@@ -13,15 +13,22 @@ import copy
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 DEFAULT_EXPORT_PATH = "/home/ubuntu/m-hero-run/data/store-groups/store_groups.json"
+DEFAULT_GROUPS_DB_PATH = "/home/ubuntu/m-hero-run/data/store-groups/store_groups.sqlite3"
+DEFAULT_PUBLIC_BASE_URL = "https://sso-after-sales.m-hero.com"
 HTTP_TTL_SECONDS = 15.0
+_LOCAL_DEV_HOSTS = frozenset({"127.0.0.1", "localhost", "testserver", "::1"})
+_URL_DISABLED_VALUES = frozenset({"0", "false", "off", "no", "none"})
+_SQLITE_CHUNK_SIZE = 400
 
 STANDARD_REGIONS = (
     "华北区",
@@ -406,3 +413,252 @@ def get_store_mappings() -> dict[str, dict[str, Any]]:
         if not isinstance(raw, dict):
             return {}
         return {str(k): copy.deepcopy(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def _extract_host_name(host_header: str) -> str:
+    raw = str(host_header or "").split(",")[0].strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urllib.parse.urlparse(raw).netloc or raw
+    raw = raw.split("/")[0].strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end].lower() if end > 0 else raw.lower()
+    return raw.split(":")[0].strip().lower()
+
+
+def segments_public_base(host_header: str = "") -> str:
+    """解析「门店与用户分群」系统访问根地址（网关感知 + 本地开发回退）。"""
+    host = _extract_host_name(host_header)
+    if host in _LOCAL_DEV_HOSTS:
+        groups_url = os.getenv("MHERO_GROUPS_URL", "").strip()
+        if groups_url and groups_url.lower() not in _URL_DISABLED_VALUES:
+            clean = groups_url.rstrip("/")
+            if clean.endswith("/api/v1/export"):
+                clean = clean[: -len("/api/v1/export")].rstrip("/")
+            if clean:
+                return clean
+    pub_base = (os.getenv("MHERO_PUBLIC_BASE_URL") or "").strip().rstrip("/") or DEFAULT_PUBLIC_BASE_URL
+    return f"{pub_base}/segments"
+
+
+def owner_profile_url(owner_id: str | None, *, host_header: str = "") -> str:
+    """构造车主专属档案页直达链接；`owner_id` 为空时返回空字符串。"""
+    val = str(owner_id or "").strip()
+    if not val:
+        return ""
+    return f"{segments_public_base(host_header)}/owners/{urllib.parse.quote(val, safe='')}"
+
+
+def vehicle_profile_url(vin: str | None, *, host_header: str = "") -> str:
+    """构造车辆专属档案页直达链接（自动大写标准化）；`vin` 为空时返回空字符串。"""
+    val = str(vin or "").strip().upper()
+    if not val:
+        return ""
+    return f"{segments_public_base(host_header)}/vehicles/{urllib.parse.quote(val, safe='')}"
+
+
+def _resolve_groups_db_path() -> Path:
+    env_raw = os.getenv("MHERO_GROUPS_DB_PATH", "").strip()
+    if env_raw:
+        return Path(env_raw).expanduser()
+    return Path(DEFAULT_GROUPS_DB_PATH)
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(r[1]) for r in rows}
+    except sqlite3.Error:
+        return set()
+
+
+def _iter_chunks(items: list[str], size: int = _SQLITE_CHUNK_SIZE) -> Iterable[list[str]]:
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def lookup_vehicles_owners(
+    vins: Iterable[str] = (),
+    owner_ids: Iterable[str] = (),
+    *,
+    host_header: str = "",
+) -> dict[str, dict[str, Any]]:
+    """只读批量反查车辆档案与车主档案，返回 `{"by_vin": {...}, "by_owner": {...}}`。
+
+    严格零副作用：禁用、库文件不存在、表缺失或只读锁超时时静默降级返回已查得或空结果，绝不抛出异常。
+    """
+    empty: dict[str, dict[str, Any]] = {"by_vin": {}, "by_owner": {}}
+    if _is_disabled():
+        return empty
+
+    db_path = _resolve_groups_db_path()
+    try:
+        if not db_path.is_file():
+            return empty
+    except OSError:
+        return empty
+
+    clean_vins: list[str] = []
+    seen_vins: set[str] = set()
+    for v in vins or ():
+        s = str(v or "").strip().upper()
+        if s and s not in seen_vins:
+            seen_vins.add(s)
+            clean_vins.append(s)
+
+    clean_owners: list[str] = []
+    seen_owners: set[str] = set()
+    for oid in owner_ids or ():
+        s = str(oid or "").strip()
+        if s and s not in seen_owners:
+            seen_owners.add(s)
+            clean_owners.append(s)
+
+    if not clean_vins and not clean_owners:
+        return empty
+
+    by_vin: dict[str, dict[str, Any]] = {}
+    by_owner: dict[str, dict[str, Any]] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+        conn.row_factory = sqlite3.Row
+
+        va_cols = _table_columns(conn, "vehicle_attribution")
+        op_cols = _table_columns(conn, "owner_profiles")
+        cs_cols = _table_columns(conn, "canonical_stores")
+
+        raw_vehicles: list[dict[str, str]] = []
+        extra_owner_ids: list[str] = []
+        extra_seen: set[str] = set(seen_owners)
+
+        if clean_vins and va_cols and "vin" in va_cols:
+            def _va_sel(col: str) -> str:
+                return f"va.{col}" if col in va_cols else f"'' AS {col}"
+
+            has_cs = bool(cs_cols and "code" in cs_cols and "name" in cs_cols and "target_code" in va_cols)
+            cs_join = "LEFT JOIN canonical_stores cs ON cs.code = va.target_code" if has_cs else ""
+            cs_name_expr = "COALESCE(cs.name, '') AS cs_name" if has_cs else "'' AS cs_name"
+
+            select_sql = (
+                "SELECT "
+                f"{_va_sel('vin')}, {_va_sel('plate')}, {_va_sel('owner_id')}, "
+                f"{_va_sel('owner_name')}, {_va_sel('owner_name_masked')}, "
+                f"{_va_sel('user_id')}, {_va_sel('user_name')}, {_va_sel('user_name_masked')}, "
+                f"{_va_sel('aftersales_series')}, {_va_sel('series')}, {_va_sel('model')}, "
+                f"{_va_sel('target_code')}, {_va_sel('own_store_code')}, {_va_sel('own_store_name')}, "
+                f"{cs_name_expr} "
+                f"FROM vehicle_attribution va {cs_join} "
+                "WHERE va.vin IN ({placeholders})"
+            )
+            for chunk in _iter_chunks(clean_vins):
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(select_sql.format(placeholders=ph), chunk).fetchall()
+                for row in rows:
+                    vin_u = str(row["vin"] or "").strip().upper()
+                    if not vin_u:
+                        continue
+                    oid = str(row["owner_id"] or "").strip()
+                    uid = str(row["user_id"] or "").strip()
+                    oname = str(row["owner_name"] or "").strip()
+                    uname = str(row["user_name"] or "").strip()
+                    if oid and not oname and oid not in extra_seen:
+                        extra_seen.add(oid)
+                        extra_owner_ids.append(oid)
+                    if uid and not uname and uid not in extra_seen:
+                        extra_seen.add(uid)
+                        extra_owner_ids.append(uid)
+                    raw_vehicles.append(
+                        {
+                            "vin": vin_u,
+                            "plate": str(row["plate"] or "").strip(),
+                            "owner_id": oid,
+                            "owner_name": oname,
+                            "owner_name_masked": str(row["owner_name_masked"] or "").strip(),
+                            "user_id": uid,
+                            "user_name": uname,
+                            "user_name_masked": str(row["user_name_masked"] or "").strip(),
+                            "aftersales_series": str(row["aftersales_series"] or "").strip(),
+                            "series": str(row["series"] or "").strip(),
+                            "model": str(row["model"] or "").strip(),
+                            "target_code": str(row["target_code"] or "").strip(),
+                            "own_store_code": str(row["own_store_code"] or "").strip(),
+                            "own_store_name": str(row["own_store_name"] or "").strip(),
+                            "cs_name": str(row["cs_name"] or "").strip(),
+                        }
+                    )
+
+        all_owner_query_ids = clean_owners + extra_owner_ids
+        owner_lookup_map: dict[str, dict[str, Any]] = {}
+        if all_owner_query_ids and op_cols and "owner_id" in op_cols:
+            def _op_sel(col: str) -> str:
+                return col if col in op_cols else f"'' AS {col}"
+
+            op_sql = (
+                "SELECT "
+                f"{_op_sel('owner_id')}, {_op_sel('customer_name')}, {_op_sel('name_masked')}, "
+                f"{_op_sel('phone')}, {_op_sel('primary_store_code')}, "
+                f"{_op_sel('primary_store_name')}, {_op_sel('primary_region')} "
+                "FROM owner_profiles WHERE owner_id IN ({placeholders})"
+            )
+            for chunk in _iter_chunks(all_owner_query_ids):
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(op_sql.format(placeholders=ph), chunk).fetchall()
+                for row in rows:
+                    oid = str(row["owner_id"] or "").strip()
+                    if not oid:
+                        continue
+                    cname = str(row["customer_name"] or "").strip() or str(row["name_masked"] or "").strip()
+                    rec = {
+                        "owner_id": oid,
+                        "customer_name": cname,
+                        "phone": str(row["phone"] or "").strip(),
+                        "store_code": str(row["primary_store_code"] or "").strip(),
+                        "store_name": str(row["primary_store_name"] or "").strip(),
+                        "region": normalize_region(row["primary_region"]),
+                        "owner_url": owner_profile_url(oid, host_header=host_header),
+                    }
+                    owner_lookup_map[oid] = rec
+                    if oid in seen_owners:
+                        by_owner[oid] = rec
+
+        for rv in raw_vehicles:
+            vin_u = rv["vin"]
+            oid = rv["owner_id"]
+            uid = rv["user_id"]
+            oname = rv["owner_name"] or (owner_lookup_map.get(oid, {}).get("customer_name") or "") or rv["owner_name_masked"]
+            uname = rv["user_name"] or (owner_lookup_map.get(uid, {}).get("customer_name") or "") or rv["user_name_masked"]
+            primary_pid = oid or uid
+            primary_pname = (oname or uname) if oid else (uname or oname)
+            store_code = rv["target_code"] or rv["own_store_code"]
+            store_name = rv["cs_name"] or rv["own_store_name"]
+            series = rv["aftersales_series"] or rv["series"]
+            by_vin[vin_u] = {
+                "vin": vin_u,
+                "plate": rv["plate"],
+                "owner_id": oid,
+                "owner_name": oname,
+                "user_id": uid,
+                "user_name": uname,
+                "primary_person_id": primary_pid,
+                "primary_person_name": primary_pname,
+                "series": series,
+                "model": rv["model"],
+                "store_code": store_code,
+                "store_name": store_name,
+                "owner_url": owner_profile_url(primary_pid, host_header=host_header),
+                "vehicle_url": vehicle_profile_url(vin_u, host_header=host_header),
+            }
+    except (sqlite3.Error, OSError):
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    return {"by_vin": by_vin, "by_owner": by_owner}
