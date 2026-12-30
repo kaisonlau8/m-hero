@@ -117,8 +117,8 @@ def test_cards_filtered_only_when_flag_on(monkeypatch, tmp_path):
     assert 'data-id="report"' in html and 'data-id="store_map"' in html
     assert 'data-id="nss"' not in html and 'data-id="vip"' not in html
     api = client(m, "bob", "supervisor", ["report", "hub"]).get("/api/status", base_url="http://hub.test").get_json()
-    # 猛士联络人、门店与用户分群、售后网点地图、30城客户热力图是登录即可见的公共入口；需要授权的系统仍只展示区域报表。
-    assert [s["id"] for s in api["services"]] == ["report", "contacts", "groups", "store_map", "heatmap"]
+    # 仅售后网点地图、30城客户热力图两个静态公网站点为公共入口；猛士联络人与门店与用户分群严格按权限模板/授权过滤。
+    assert [s["id"] for s in api["services"]] == ["report", "store_map", "heatmap"]
     html = client(m, "alice", "admin", [], ga=True).get("/", base_url="http://hub.test").get_data(as_text=True)
     assert "NSS 问卷提醒" in html and "账号管理" in html
     html = client(m, "bob", "supervisor", ["report", "hub"]).get("/", base_url="http://hub.test").get_data(as_text=True)
