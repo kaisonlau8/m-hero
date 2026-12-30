@@ -236,7 +236,7 @@ def _normalize_store_record(item: dict[str, Any]) -> dict[str, Any]:
         "store_func": str(item.get("store_func") or "").strip(),
         "full_name": mask_sensitive_text(str(item.get("full_name") or "").strip()),
         "address": mask_sensitive_text(str(item.get("address") or "").strip()),
-        "email": str(item.get("email") or "").strip(),
+        "email": mask_sensitive_text(str(item.get("email") or "").strip()),
         "joined_at": str(item.get("joined_at") or "").strip(),
         "supervisor_name": _extract_supervisor_name(item),
         "service_manager_names": _extract_service_manager_names(item),
@@ -446,9 +446,9 @@ def _store_hit(st: dict[str, Any]) -> dict[str, Any]:
         "store_status": str(st.get("status") or "active"),
         "store_type": str(st.get("store_type") or ""),
         "store_func": str(st.get("store_func") or ""),
-        "full_name": str(st.get("full_name") or ""),
-        "address": str(st.get("address") or ""),
-        "email": str(st.get("email") or ""),
+        "full_name": mask_sensitive_text(str(st.get("full_name") or "")),
+        "address": mask_sensitive_text(str(st.get("address") or "")),
+        "email": mask_sensitive_text(str(st.get("email") or "")),
         "joined_at": str(st.get("joined_at") or ""),
         "supervisor_name": str(st.get("supervisor_name") or ""),
         "service_manager_names": list(st.get("service_manager_names") or []),
@@ -875,6 +875,8 @@ def lookup_store_detail(store_code: str | None, *, host_header: str = "") -> dic
             except sqlite3.Error:
                 pass
 
+    base["email"] = mask_sensitive_text(base["email"])
+    base["address"] = mask_sensitive_text(base["address"])
     final_code = base["code"]
     base["store_url"] = store_profile_url(final_code, system="groups", host_header=host_header)
     base["cross_links"] = build_store_cross_links(final_code, host_header=host_header)

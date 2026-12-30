@@ -399,7 +399,7 @@ def test_resolve_store_legacy_fields_and_lookup_store_detail(tmp_path: Path, mon
         "store_func": "用户中心",
         "full_name": "猛士汽车科技（武汉）光谷用户中心有限公司",
         "address": "湖北省武汉市江夏区光谷大道88号 联系13812345678",
-        "email": "whgg@example.invalid",
+        "email": "13812345678@qq.com",
         "joined_at": "2024-06-01",
         "supervisor_name": "许三林",
         "service_manager_names": ["金铃伟", "陈二"],
@@ -429,6 +429,8 @@ def test_resolve_store_legacy_fields_and_lookup_store_detail(tmp_path: Path, mon
         assert hit["legacy_code"] == "OLD_HUB_02"
         assert hit["legacy_name"] == "猛士武汉江夏旧中心"
         assert "138****5678" in hit["address"] and "13812345678" not in hit["address"]
+        assert hit["email"] == "138****5678@qq.com"
+        assert "13812345678" not in hit["email"]
 
     # 2) lookup_store_detail 仅靠快照也能优雅返回标准门店信息 + 7 系统 cross_links
     d_snap = lookup_store_detail("old_hub_02")
@@ -438,6 +440,8 @@ def test_resolve_store_legacy_fields_and_lookup_store_detail(tmp_path: Path, mon
     assert d_snap["supervisor_name"] == "许三林"
     assert d_snap["service_manager_names"] == ["金铃伟", "陈二"]
     assert "13812345678" not in d_snap["address"]
+    assert d_snap["email"] == "138****5678@qq.com"
+    assert "13812345678" not in json.dumps(d_snap, ensure_ascii=False)
     assert len(d_snap["cross_links"]) == 7
     assert d_snap["store_url"] == "https://sso-after-sales.m-hero.com/segments/stores/MSCHUB002"
 
@@ -471,7 +475,7 @@ def test_resolve_store_legacy_fields_and_lookup_store_detail(tmp_path: Path, mon
     conn.execute(
         "INSERT INTO canonical_stores VALUES "
         "('MSCCQS001', '猛士重庆南岸中心', '西南区', 'active', '重庆南岸全称', 'OLD_CQ_1', '重庆旧店', "
-        "'代理店', '交付服务中心', '重庆市南岸区99号', 'cq@example.invalid', '2025-01-15', '李督导', "
+        "'代理店', '交付服务中心', '重庆市南岸区99号', '13900001111@163.com', '2025-01-15', '李督导', "
         "'[{\"name\": \"赵经理\", \"phone\": \"13900001111\"}]', 1, '陈工', '西南技术大区', '川渝片区')"
     )
     conn.commit()
@@ -487,6 +491,7 @@ def test_resolve_store_legacy_fields_and_lookup_store_detail(tmp_path: Path, mon
     assert d_db["service_manager_names"] == ["赵经理"]
     assert d_db["feishu_ready"] is True
     assert d_db["tech_region"] == "川渝片区"
+    assert d_db["email"] == "139****1111@163.com"
     assert d_db["store_url"] == "http://127.0.0.1:9016/stores/MSCCQS001"
     assert "13900001111" not in json.dumps(d_db, ensure_ascii=False)
 
