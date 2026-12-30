@@ -258,18 +258,18 @@ def test_dispatch_rule_to_recipients_respects_delivery_mode(tmp_path: Path, monk
         {
             "name": "仅发待办规则",
             "delivery_mode": "todo",
-            "trigger_type": "unassigned_group_detected",
+            "trigger_type": "unmapped_store_detected",
             "recipient_roles": ["supervisor"],
             "custom_recipients": "陈主管:13912345678",
-            "title_template": "待归属 {待归属群数} 个",
-            "body_template": "示例：{示例群名称}",
-            "todo_summary_template": "认领 {待归属群数} 个客户群",
+            "title_template": "待关联 {待归并数} 条",
+            "body_template": "示例：{示例门店名称}",
+            "todo_summary_template": "确认待关联门店 {待归并数} 条",
         }
     )
     res = dispatch_rule_to_recipients(
         store,
         rule,
-        context={"待归属群数": 3, "示例群名称": "武汉车友1群"},
+        context={"待归并数": 3, "示例门店名称": "武汉猛士体验店"},
         recipients=[
             {"name": "张督导", "role": "supervisor", "open_id": "ou_sup_1"},
             {"name": "李店长", "role": "store", "open_id": "ou_store_1"},  # 未勾选 store，应被过滤
@@ -284,7 +284,10 @@ def test_dispatch_rule_to_recipients_respects_delivery_mode(tmp_path: Path, monk
     send_calls = [body for url, body in calls if url.endswith("/api/v1/notify/send")]
     assert len(send_calls) == 2
     assert all(c["channel"] == "todo" for c in send_calls)
-    assert send_calls[0]["todo"]["summary"] == "认领 3 个客户群"
+    assert send_calls[0]["todo"]["summary"] == "确认待关联门店 3 条"
+    assert send_calls[0]["todo"]["origin_url"].endswith("/segments/mappings?status=pending")
+    assert send_calls[0]["todo"]["origin_title"] == "前往处理门店关联"
+    assert "/segments/mappings?status=pending" in send_calls[0]["todo"]["description"]
 
 
 def test_heroclaw_context_propagates_metadata_to_client_and_todo_complete(monkeypatch):
@@ -665,3 +668,207 @@ def test_heroclaw_client_central_config_and_audit_sync(monkeypatch):
     assert len(aud) == 1 and aud[0]["actor"] == "admin"
     assert calls[0][0] == "PUT" and calls[0][1].endswith("/api/v1/configs/nss")
     assert calls[0][2]["actor"] == "张超管" and calls[0][2]["change_summary"] == "更新 90 天回访模板"
+
+
+def test_action_link_route_table_and_all_channel_injection(monkeypatch):
+    from mhero_auth.heroclaw import (
+        ensure_card_action_button,
+        ensure_post_action_link,
+        ensure_text_action_link,
+        ensure_todo_action_link,
+        resolve_action_link,
+    )
+
+    monkeypatch.setenv("MHERO_PUBLIC_BASE_URL", "https://sso-after-sales.m-hero.com")
+    # 全 9 大系统默认路由与事件路由精确校验
+    cases = [
+        ("groups", "pending_store_mappings", "/segments/mappings?status=pending", "前往处理门店关联"),
+        ("groups", "unmapped_store_detected", "/segments/mappings?status=pending", "前往处理门店关联"),
+        ("groups", "segment_changed", "/segments/segments", "查看门店分群"),
+        ("groups", "", "/segments/mappings", "进入门店与用户分群"),
+        ("cleaner", "weekly_summary", "/timeout/weekly-reports", "查看拉群周报"),
+        ("cleaner", "timeout_threshold", "/timeout/timeout", "查看超时提醒统计"),
+        ("cleaner", "", "/timeout/", "进入企业微信管理"),
+        ("nss", "weekly_report", "/nss/weekly-reports", "查看 NSS 周报"),
+        ("nss", "", "/nss/", "进入 NSS 问卷提醒"),
+        ("accident", "report_ready", "/accident/reports", "下载事故车报表"),
+        ("accident", "", "/accident/data", "查看事故车工单"),
+        ("vip", "", "/vip/", "进入 VIP 保养提醒"),
+        ("report", "exemption_submitted", "/report/admin/exemptions", "处理豁免申请"),
+        ("report", "exemption_custom_action", "/report/admin/exemptions", "处理豁免申请"),
+        ("report", "", "/report/", "查看区域报表"),
+        ("dms", "", "/dms/", "进入 DMS 数据同步控制台"),
+        ("contacts", "", "/contacts/", "查看猛士联络人"),
+        ("heroclaw", "", "/heroclaw/", "打开通知控制台"),
+    ]
+    for sys_id, ev, exp_path, exp_lbl in cases:
+        url, lbl = resolve_action_link(sys_id, ev)
+        assert url == f"https://sso-after-sales.m-hero.com{exp_path}", (sys_id, ev, url)
+        assert lbl == exp_lbl, (sys_id, ev, lbl)
+
+    # 显式相对路径自动拼接环境变量 MHERO_PUBLIC_BASE_URL
+    monkeypatch.setenv("MHERO_PUBLIC_BASE_URL", "https://custom.example.com/")
+    u_rel, l_rel = resolve_action_link("contacts", action_url="/contacts/stores/MSCHUB002/edit", action_label="前往补全门店信息")
+    assert u_rel == "https://custom.example.com/contacts/stores/MSCHUB002/edit"
+    assert l_rel == "前往补全门店信息"
+
+    # 卡片按钮自动追加（置于尾部 note 之前），且不覆写已有自定义按钮
+    raw_card = {
+        "header": {"title": {"tag": "plain_text", "content": "测试卡片"}},
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": "正文"}},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": "页脚"}]},
+        ],
+    }
+    enriched = ensure_card_action_button(raw_card, "https://sso-after-sales.m-hero.com/vip/", "进入 VIP 保养提醒")
+    assert len(raw_card["elements"]) == 2  # 不原地修改调用方字典
+    assert len(enriched["elements"]) == 3
+    assert enriched["elements"][1]["tag"] == "action"
+    assert enriched["elements"][1]["actions"][0]["url"] == "https://sso-after-sales.m-hero.com/vip/"
+    assert enriched["elements"][1]["actions"][0]["text"]["content"] == "进入 VIP 保养提醒"
+    assert enriched["elements"][2]["tag"] == "note"
+
+    # 已有自定义按钮的卡片严禁覆写或重复追加
+    custom_btn_card = {
+        "header": {"title": {"tag": "plain_text", "content": "自定义按钮卡片"}},
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": "正文"}},
+            {"tag": "action", "actions": [{"tag": "button", "type": "default", "text": {"tag": "plain_text", "content": "我已知晓"}, "value": {"k": "1"}}]},
+        ],
+    }
+    untouched = ensure_card_action_button(custom_btn_card, "https://sso-after-sales.m-hero.com/vip/", "进入 VIP 保养提醒")
+    assert untouched == custom_btn_card
+
+    # 纯文本与富文本幂等附加链接
+    t1 = ensure_text_action_link("请核查工单", "https://sso-after-sales.m-hero.com/accident/data", "查看事故车工单")
+    assert t1 == "请核查工单\n查看事故车工单：https://sso-after-sales.m-hero.com/accident/data"
+    assert ensure_text_action_link(t1, "https://sso-after-sales.m-hero.com/accident/data", "查看事故车工单") == t1
+
+    p1 = ensure_post_action_link({"zh_cn": {"title": "周报", "content": [[{"tag": "text", "text": "汇总"}]]}}, "https://sso-after-sales.m-hero.com/nss/weekly-reports", "查看 NSS 周报")
+    assert p1["zh_cn"]["content"][-1] == [{"tag": "a", "text": "查看 NSS 周报", "href": "https://sso-after-sales.m-hero.com/nss/weekly-reports"}]
+    assert ensure_post_action_link(p1, "https://sso-after-sales.m-hero.com/nss/weekly-reports", "查看 NSS 周报") == p1
+
+    # 待办自动写入 origin_url/origin_title 与 description 末尾链接
+    todo_enriched = ensure_todo_action_link({"summary": "审批申请", "description": "请及时处理"}, "report", event_type="exemption_submitted")
+    assert todo_enriched["origin_url"] == "https://custom.example.com/report/admin/exemptions"
+    assert todo_enriched["origin_title"] == "处理豁免申请"
+    assert "处理豁免申请：https://custom.example.com/report/admin/exemptions" in todo_enriched["description"]
+
+
+def test_heroclaw_client_auto_and_explicit_action_links(monkeypatch):
+    captured: list[dict] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 20.0):
+        body = json.loads(req.data.decode("utf-8"))
+        captured.append(body)
+        return _FakeResp({"ok": True, "notify_ok": True, "todo_ok": True, "message_id": "om_1"})
+
+    monkeypatch.setenv("MHERO_HEROCLAW_URL", "http://127.0.0.1:9017")
+    monkeypatch.setenv("MHERO_PUBLIC_BASE_URL", "https://sso-after-sales.m-hero.com")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    hc = HeroClawClient("cleaner")
+    hc.send_text("ou_1", "超时汇总", event_type="timeout_threshold")
+    assert captured[-1]["action_url"] == "https://sso-after-sales.m-hero.com/timeout/timeout"
+    assert captured[-1]["action_label"] == "查看超时提醒统计"
+    assert "查看超时提醒统计：https://sso-after-sales.m-hero.com/timeout/timeout" in captured[-1]["text"]
+
+    hc.send_chat_card(
+        "oc_grp_1",
+        {"header": {"title": {"tag": "plain_text", "content": "周报"}}, "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "内容"}}]},
+        event_type="weekly_summary",
+    )
+    btn = captured[-1]["card"]["elements"][-1]["actions"][0]
+    assert btn["url"] == "https://sso-after-sales.m-hero.com/timeout/weekly-reports"
+    assert btn["text"]["content"] == "查看拉群周报"
+
+    hc.send_webhook(
+        "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        {"header": {"title": {"tag": "plain_text", "content": "自定义链接"}}, "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "内容"}}]},
+        action_url="https://sso-after-sales.m-hero.com/timeout/groups?filter=pending",
+        action_label="立即查看",
+    )
+    btn2 = captured[-1]["card"]["elements"][-1]["actions"][0]
+    assert btn2["url"] == "https://sso-after-sales.m-hero.com/timeout/groups?filter=pending"
+    assert btn2["text"]["content"] == "立即查看"
+
+
+def test_groups_unassigned_customer_group_rule_completely_removed_and_filtered(tmp_path: Path, monkeypatch):
+    from mhero_auth.heroclaw import is_removed_group_assign_rule, validate_notify_rule_payload
+
+    monkeypatch.delenv("MHERO_HEROCLAW_URL", raising=False)
+    groups_spec = SYSTEM_CATALOG["groups"]
+    trig_keys = [t["key"] for t in groups_spec["triggers"]]
+    assert "unassigned_group_detected" not in trig_keys
+    assert "unmapped_store_detected" in trig_keys
+    assert "segment_updated" in trig_keys
+
+    var_keys = [v["key"] for v in groups_spec["variables"]]
+    assert "待归属群数" not in var_keys
+    assert "示例群名称" not in var_keys
+
+    rule_ids = [r["id"] for r in groups_spec["default_rules"]]
+    assert "groups_unassigned_alert" not in rule_ids
+    assert "groups_unmapped_store_alert" in rule_ids
+
+    # 历史遗留 JSON 中若仍包含未归属客户群规则，list_rules() 必须自动过滤
+    legacy_path = tmp_path / "groups_legacy.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "id": "groups_unassigned_alert",
+                        "name": "未归属门店客户群认领提醒",
+                        "enabled": True,
+                        "trigger_type": "unassigned_group_detected",
+                        "delivery_mode": "both",
+                        "title_template": "客户群待指派门店提醒",
+                        "body_template": "请指派客户群",
+                        "todo_summary_template": "指派未归属门店客户群",
+                    },
+                    {
+                        "id": "custom_pending_groups",
+                        "name": "自定义未归属客户群巡检",
+                        "enabled": True,
+                        "trigger_type": "pending_groups",
+                        "delivery_mode": "todo",
+                        "title_template": "客户群归属提醒",
+                        "body_template": "待指派客户群",
+                        "todo_summary_template": "指派未归属门店客户群（共10个）",
+                    },
+                    {
+                        "id": "groups_unmapped_store_alert",
+                        "name": "新增待关联门店记录提醒",
+                        "enabled": True,
+                        "trigger_type": "unmapped_store_detected",
+                        "delivery_mode": "notify",
+                        "title_template": "待关联门店名称确认提醒（{待归并数} 条）",
+                        "body_template": "请确认 {示例门店名称}",
+                        "todo_summary_template": "确认待关联门店名称（共{待归并数}条）",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    store = NotifyConfigStore("groups", legacy_path)
+    loaded = store.list_rules()
+    assert [r["id"] for r in loaded] == ["groups_unmapped_store_alert"]
+    assert all(not is_removed_group_assign_rule(r, system_id="groups") for r in loaded)
+
+    # 禁止重新保存已下线的客户群归属规则
+    errs = validate_notify_rule_payload(
+        {
+            "id": "groups_unassigned_alert",
+            "name": "未归属门店客户群认领提醒",
+            "trigger_type": "unassigned_group_detected",
+            "delivery_mode": "both",
+            "title_template": "x",
+            "body_template": "y",
+            "todo_summary_template": "z",
+        },
+        system_id="groups",
+    )
+    assert errs and "已下线" in errs[0]

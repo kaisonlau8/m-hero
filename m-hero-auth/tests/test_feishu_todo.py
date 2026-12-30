@@ -429,3 +429,54 @@ def test_normalize_todo_config_and_should_create_todo():
     both_off = {"todo_for_supervisor": False, "todo_for_store": False}
     for r in ("supervisor", "admin", "national", "store", "service_manager", "manager", "other_role"):
         assert should_create_todo(r, both_off) is False
+
+
+def test_create_todo_auto_origin_link_and_description_append(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("MHERO_HEROCLAW_URL", raising=False)
+    monkeypatch.setenv("MHERO_PUBLIC_BASE_URL", "https://sso-after-sales.m-hero.com")
+
+    def handler(rec, _idx):
+        if rec["url"].endswith("/auth/v3/tenant_access_token/internal"):
+            return _FakeHTTPResponse({"code": 0, "tenant_access_token": "tok_link", "expire": 7200})
+        return _FakeHTTPResponse({"code": 0, "data": {"task": {"guid": "guid_link_1", "url": "https://applink.feishu.cn/todo/guid_link_1"}}})
+
+    calls = _install_mock_urlopen(monkeypatch, handler)
+    cli = FeishuTodoClient("cli_link_app", "sec_link", system="report")
+    res = cli.create_todo(
+        summary="审批指标豁免申请",
+        assignee_open_ids=["ou_adm_1"],
+        description="门店提交了修正申请",
+        event_type="exemption_submitted",
+    )
+    assert res.ok is True
+    body = calls[-1]["body"]
+    assert body["origin"] == {
+        "platform_i18n_name": {"zh_cn": "区域报表"},
+        "href": {
+            "title": "处理豁免申请",
+            "url": "https://sso-after-sales.m-hero.com/report/admin/exemptions",
+        },
+    }
+    assert "处理豁免申请：https://sso-after-sales.m-hero.com/report/admin/exemptions" in body["description"]
+
+
+def test_delete_todo_success_and_404_idempotent(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("MHERO_HEROCLAW_URL", raising=False)
+
+    def handler(rec, _idx):
+        if rec["url"].endswith("/auth/v3/tenant_access_token/internal"):
+            return _FakeHTTPResponse({"code": 0, "tenant_access_token": "tok_del", "expire": 7200})
+        if rec["method"] == "DELETE" and "guid_del_ok" in rec["url"]:
+            return _FakeHTTPResponse({"code": 0, "data": {}})
+        if rec["method"] == "DELETE" and "guid_del_404" in rec["url"]:
+            raise _http_error(rec["url"], 404, {"code": 1470404, "msg": "task not found"})
+        raise AssertionError(rec)
+
+    calls = _install_mock_urlopen(monkeypatch, handler)
+    cli = FeishuTodoClient("cli_del_app", "sec_del")
+    r_ok = cli.delete_todo("guid_del_ok")
+    assert r_ok.ok is True and r_ok.action == "deleted" and r_ok.task_guid == "guid_del_ok"
+
+    r_404 = cli.delete_todo("guid_del_404")
+    assert r_404.ok is True and r_404.action == "already_gone" and r_404.task_guid == "guid_del_404"
+    assert calls[-1]["method"] == "DELETE"

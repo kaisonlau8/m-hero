@@ -460,6 +460,49 @@ class FeishuTodoClient:
             error=str(td.get("error") or raw.get("error") or ""),
         )
 
+    def _resolve_todo_link(
+        self,
+        *,
+        origin_name: str = "",
+        origin_url: str = "",
+        origin_title: str = "前往处理",
+        action_url: str = "",
+        action_label: str = "",
+        system: str = "",
+        event_type: str = "",
+    ) -> tuple[str, str, str]:
+        """解析待办的 (origin_name, origin_url, origin_title)，并在缺失显式链接时按系统自动补齐默认直达链接。"""
+        explicit_url = str(action_url or origin_url or "").strip()
+        clean_origin_name = str(origin_name or "").strip()
+        sys_hint = str(system or self.system or clean_origin_name or "").strip()
+
+        if explicit_url:
+            if explicit_url.startswith("/"):
+                from .heroclaw import public_base_url
+
+                eff_url = f"{public_base_url()}{explicit_url}"
+            else:
+                eff_url = explicit_url
+            eff_title = str(action_label or origin_title or "前往处理").strip() or "前往处理"
+            return clean_origin_name or sys_hint, eff_url, eff_title
+
+        if sys_hint or str(event_type or "").strip():
+            from .heroclaw import get_system_spec, resolve_action_link
+
+            eff_url, default_label = resolve_action_link(
+                sys_hint or "heroclaw",
+                str(event_type or "").strip(),
+                action_label=str(action_label or "").strip(),
+            )
+            custom_ot = str(origin_title or "").strip()
+            eff_title = str(action_label or "").strip() or (
+                custom_ot if (custom_ot and custom_ot != "前往处理") else default_label
+            )
+            eff_name = clean_origin_name or get_system_spec(sys_hint or "heroclaw")["name"]
+            return eff_name, eff_url, eff_title
+
+        return clean_origin_name, "", str(action_label or origin_title or "前往处理").strip() or "前往处理"
+
     def create_todo(
         self,
         *,
@@ -471,6 +514,9 @@ class FeishuTodoClient:
         origin_name: str = "",
         origin_url: str = "",
         origin_title: str = "前往处理",
+        action_url: str = "",
+        action_label: str = "",
+        event_type: str = "",
         system: str = "",
         dedup_key: str = "",
         mode: int = 2,
@@ -488,6 +534,22 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=False, action="disabled")
         if self.dry_run:
             return FeishuTodoResult(ok=True, action="dry_run")
+
+        eff_origin_name, eff_origin_url, eff_origin_title = self._resolve_todo_link(
+            origin_name=origin_name,
+            origin_url=origin_url,
+            origin_title=origin_title,
+            action_url=action_url,
+            action_label=action_label,
+            system=system,
+            event_type=event_type,
+        )
+        eff_desc = str(description or "")
+        if eff_origin_url:
+            from .heroclaw import ensure_text_action_link
+
+            eff_desc = ensure_text_action_link(eff_desc, eff_origin_url, eff_origin_title)
+
         if self._use_heroclaw():
             try:
                 from .heroclaw import HeroClawClient
@@ -496,14 +558,17 @@ class FeishuTodoClient:
                 resp = hc.dispatch_todo(
                     action="create",
                     summary=clean_summary,
-                    description=_truncate_utf8(description, 3000),
+                    description=_truncate_utf8(eff_desc, 3000),
                     assignee_open_ids=assignees,
                     follower_open_ids=follower_open_ids,
                     due_at=due_at,
                     is_all_day=is_all_day,
-                    origin_name=origin_name,
-                    origin_url=origin_url,
-                    origin_title=origin_title,
+                    origin_name=eff_origin_name or origin_name,
+                    origin_url=eff_origin_url,
+                    origin_title=eff_origin_title,
+                    action_url=eff_origin_url,
+                    action_label=eff_origin_title,
+                    event_type=event_type,
                     dedup_key=dedup_key,
                     mode=mode,
                     reminder_minutes=reminder_minutes,
@@ -530,7 +595,7 @@ class FeishuTodoClient:
             "members": members,
             "mode": int(mode),
         }
-        clean_desc = _truncate_utf8(description, 3000)
+        clean_desc = _truncate_utf8(eff_desc, 3000)
         if clean_desc:
             payload["description"] = clean_desc
 
@@ -540,15 +605,15 @@ class FeishuTodoClient:
             if reminder_minutes is not None:
                 payload["reminders"] = [{"relative_fire_minute": int(reminder_minutes)}]
 
-        clean_origin_name = (origin_name or "").strip()
-        clean_origin_url = (origin_url or "").strip()
+        clean_origin_name = (eff_origin_name or "").strip()
+        clean_origin_url = (eff_origin_url or "").strip()
         if clean_origin_name or clean_origin_url:
             origin_obj: dict[str, Any] = {
                 "platform_i18n_name": {"zh_cn": clean_origin_name or system or "猛士服务系统"},
             }
             if clean_origin_url:
                 origin_obj["href"] = {
-                    "title": (origin_title or "前往处理").strip() or "前往处理",
+                    "title": eff_origin_title or "前往处理",
                     "url": clean_origin_url,
                 }
             payload["origin"] = origin_obj
@@ -700,6 +765,31 @@ class FeishuTodoClient:
         except Exception as exc:  # noqa: BLE001
             return self._error_result(exc, task_guid=guid)
 
+    def delete_todo(self, task_guid: str) -> FeishuTodoResult:
+        """删除飞书 Todo（Task v2 `DELETE /task/v2/tasks/{task_guid}`）；若已不存在按幂等成功处理。"""
+        guid = str(task_guid or "").strip()
+        if not guid:
+            return FeishuTodoResult(ok=False, action="skipped", error="empty task_guid")
+        if not self.enabled:
+            return FeishuTodoResult(ok=False, task_guid=guid, action="disabled")
+        if self.dry_run:
+            return FeishuTodoResult(ok=True, task_guid=guid, action="dry_run")
+        if not self.app_id or not self.app_secret or self.app_id == "heroclaw-proxy":
+            return FeishuTodoResult(ok=False, task_guid=guid, action="disabled", error="missing app credentials")
+
+        encoded = urllib.parse.quote(guid, safe="")
+        try:
+            self._request_api("DELETE", f"/task/v2/tasks/{encoded}")
+            return FeishuTodoResult(ok=True, task_guid=guid, action="deleted")
+        except _ApiCallError as exc:
+            if exc.code == _PERMISSION_DENIED_CODE:
+                return self._error_result(exc, task_guid=guid)
+            if _is_not_found_response(exc.http_status, exc.code, exc.msg):
+                return FeishuTodoResult(ok=True, task_guid=guid, action="already_gone")
+            return self._error_result(exc, task_guid=guid)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_result(exc, task_guid=guid)
+
     def get_todo(self, task_guid: str) -> dict[str, Any] | None:
         """查询单条飞书 Todo 详情；失败/无权限/不存在时返回 ``None``。"""
         guid = str(task_guid or "").strip()
@@ -729,6 +819,9 @@ class FeishuTodoClient:
         origin_name: str = "",
         origin_url: str = "",
         origin_title: str = "前往处理",
+        action_url: str = "",
+        action_label: str = "",
+        event_type: str = "",
         system: str = "",
         dedup_key: str = "",
         mode: int = 2,
@@ -746,6 +839,22 @@ class FeishuTodoClient:
             return FeishuTodoResult(ok=False, task_guid=str(existing_task_guid or "").strip(), action="disabled")
         if self.dry_run:
             return FeishuTodoResult(ok=True, task_guid=str(existing_task_guid or "").strip(), action="dry_run")
+
+        eff_origin_name, eff_origin_url, eff_origin_title = self._resolve_todo_link(
+            origin_name=origin_name,
+            origin_url=origin_url,
+            origin_title=origin_title,
+            action_url=action_url,
+            action_label=action_label,
+            system=system,
+            event_type=event_type,
+        )
+        eff_desc = str(description or "")
+        if eff_origin_url:
+            from .heroclaw import ensure_text_action_link
+
+            eff_desc = ensure_text_action_link(eff_desc, eff_origin_url, eff_origin_title)
+
         if self._use_heroclaw():
             try:
                 from .heroclaw import HeroClawClient
@@ -755,14 +864,17 @@ class FeishuTodoClient:
                     action="upsert",
                     existing_task_guid=str(existing_task_guid or "").strip(),
                     summary=clean_summary,
-                    description=_truncate_utf8(description, 3000),
+                    description=_truncate_utf8(eff_desc, 3000),
                     assignee_open_ids=assignees,
                     follower_open_ids=follower_open_ids,
                     due_at=due_at,
                     is_all_day=is_all_day,
-                    origin_name=origin_name,
-                    origin_url=origin_url,
-                    origin_title=origin_title,
+                    origin_name=eff_origin_name or origin_name,
+                    origin_url=eff_origin_url,
+                    origin_title=eff_origin_title,
+                    action_url=eff_origin_url,
+                    action_label=eff_origin_title,
+                    event_type=event_type,
                     dedup_key=dedup_key,
                     mode=mode,
                     reminder_minutes=reminder_minutes,
@@ -784,7 +896,7 @@ class FeishuTodoClient:
             task_patch: dict[str, Any] = {"summary": clean_summary}
             update_fields: list[str] = ["summary"]
             if description is not None:
-                task_patch["description"] = _truncate_utf8(description, 3000)
+                task_patch["description"] = _truncate_utf8(eff_desc, 3000)
                 update_fields.append("description")
             if due_at is not None:
                 due_ms = parse_due_ms(due_at)
@@ -817,9 +929,12 @@ class FeishuTodoClient:
                     description=description,
                     due_at=due_at,
                     is_all_day=is_all_day,
-                    origin_name=origin_name,
-                    origin_url=origin_url,
-                    origin_title=origin_title,
+                    origin_name=eff_origin_name or origin_name,
+                    origin_url=eff_origin_url,
+                    origin_title=eff_origin_title,
+                    action_url=eff_origin_url,
+                    action_label=eff_origin_title,
+                    event_type=event_type,
                     system=system,
                     dedup_key=recreate_key,
                     mode=mode,
@@ -835,9 +950,12 @@ class FeishuTodoClient:
             description=description,
             due_at=due_at,
             is_all_day=is_all_day,
-            origin_name=origin_name,
-            origin_url=origin_url,
-            origin_title=origin_title,
+            origin_name=eff_origin_name or origin_name,
+            origin_url=eff_origin_url,
+            origin_title=eff_origin_title,
+            action_url=eff_origin_url,
+            action_label=eff_origin_title,
+            event_type=event_type,
             system=system,
             dedup_key=dedup_key,
             mode=mode,

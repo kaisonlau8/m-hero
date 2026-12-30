@@ -30,6 +30,7 @@ from typing import Any, Callable, Sequence
 logger = logging.getLogger("mhero_auth.heroclaw")
 
 BEIJING_TZ = timezone(timedelta(hours=8))
+DEFAULT_PUBLIC_BASE_URL = "https://sso-after-sales.m-hero.com"
 DELIVERY_MODES = ("notify", "todo", "both")
 DELIVERY_MODE_LABELS = {
     "notify": "仅发飞书通知",
@@ -100,21 +101,25 @@ def build_simple_feishu_card(
     footer: str = "猛士服务运营 · HeroClaw",
     button_text: str = "",
     button_url: str = "",
+    action_url: str = "",
+    action_label: str = "",
 ) -> dict[str, Any]:
     """将标题与正文模板组装为标准飞书交互卡片。"""
     elements: list[dict[str, Any]] = [
         {"tag": "div", "text": {"tag": "lark_md", "content": str(body_md or "").strip() or "—"}},
     ]
-    if button_text and button_url:
+    eff_url = str(action_url or button_url or "").strip()
+    eff_label = str(action_label or button_text or "").strip() or ("前往处理" if eff_url else "")
+    if eff_label and eff_url:
         elements.append(
             {
                 "tag": "action",
                 "actions": [
                     {
                         "tag": "button",
-                        "text": {"tag": "plain_text", "content": str(button_text)},
+                        "text": {"tag": "plain_text", "content": eff_label},
                         "type": "primary",
-                        "url": str(button_url),
+                        "url": eff_url,
                     }
                 ],
             }
@@ -134,6 +139,366 @@ def build_simple_feishu_card(
         },
         "elements": elements,
     }
+
+
+def public_base_url(override: str = "") -> str:
+    """获取对外网关公网根地址（支持通过环境变量 MHERO_PUBLIC_BASE_URL 覆盖）。"""
+    raw = str(override or os.environ.get("MHERO_PUBLIC_BASE_URL") or DEFAULT_PUBLIC_BASE_URL).strip()
+    return (raw or DEFAULT_PUBLIC_BASE_URL).rstrip("/")
+
+
+# 各业务系统与事件类型的统一默认深链接路由表（所有路径均相对 MHERO_PUBLIC_BASE_URL）
+DEFAULT_ACTION_LINKS: dict[str, dict[str, tuple[str, str]]] = {
+    "groups": {
+        "pending_store_mappings": ("/segments/mappings?status=pending", "前往处理门店关联"),
+        "unmapped_store_detected": ("/segments/mappings?status=pending", "前往处理门店关联"),
+        "groups_unmapped_store_alert": ("/segments/mappings?status=pending", "前往处理门店关联"),
+        "segment_changed": ("/segments/segments", "查看门店分群"),
+        "segment_updated": ("/segments/segments", "查看门店分群"),
+        "default": ("/segments/mappings", "进入门店与用户分群"),
+    },
+    "cleaner": {
+        "weekly_summary": ("/timeout/weekly-reports", "查看拉群周报"),
+        "weekly_coverage_report": ("/timeout/weekly-reports", "查看拉群周报"),
+        "cleaner_weekly_report": ("/timeout/weekly-reports", "查看拉群周报"),
+        "timeout_threshold": ("/timeout/timeout", "查看超时提醒统计"),
+        "store_timeout": ("/timeout/timeout", "查看超时提醒统计"),
+        "store_timeout_threshold": ("/timeout/timeout", "查看超时提醒统计"),
+        "cleaner_timeout_alert": ("/timeout/timeout", "查看超时提醒统计"),
+        "new_group_no_robot": ("/timeout/", "进入企业微信管理"),
+        "cleaner_no_robot_alert": ("/timeout/", "进入企业微信管理"),
+        "default": ("/timeout/", "进入企业微信管理"),
+    },
+    "nss": {
+        "weekly_report": ("/nss/weekly-reports", "查看 NSS 周报"),
+        "weekly_nss_report": ("/nss/weekly-reports", "查看 NSS 周报"),
+        "nss_weekly_report": ("/nss/weekly-reports", "查看 NSS 周报"),
+        "delivery_offset_due": ("/nss/", "进入 NSS 问卷提醒"),
+        "nss_90d_reminder": ("/nss/", "进入 NSS 问卷提醒"),
+        "default": ("/nss/", "进入 NSS 问卷提醒"),
+    },
+    "accident": {
+        "report_ready": ("/accident/reports", "下载事故车报表"),
+        "daily_summary_report": ("/accident/reports", "下载事故车报表"),
+        "region_national_report": ("/accident/reports", "下载事故车报表"),
+        "accident_region_daily": ("/accident/reports", "下载事故车报表"),
+        "overdue_days": ("/accident/data", "查看事故车工单"),
+        "store_daily_summary": ("/accident/data", "查看事故车工单"),
+        "default": ("/accident/data", "查看事故车工单"),
+    },
+    "vip": {
+        "default": ("/vip/", "进入 VIP 保养提醒"),
+    },
+    "report": {
+        "exemption_submitted": ("/report/admin/exemptions", "处理豁免申请"),
+        "exemption_reviewed": ("/report/admin/exemptions", "处理豁免申请"),
+        "report_exemption_submitted": ("/report/admin/exemptions", "处理豁免申请"),
+        "report_exemption_reviewed": ("/report/admin/exemptions", "处理豁免申请"),
+        "default": ("/report/", "查看区域报表"),
+    },
+    "district": {
+        "default": ("/dms/", "进入 DMS 数据同步控制台"),
+    },
+    "contacts": {
+        "default": ("/contacts/", "查看猛士联络人"),
+    },
+    "heroclaw": {
+        "default": ("/heroclaw/", "打开通知控制台"),
+    },
+}
+
+
+def resolve_action_link(
+    system_id: str,
+    event_type: str = "",
+    *,
+    action_url: str = "",
+    action_label: str = "",
+    rule_id: str = "",
+    scene: str = "",
+    base_url: str = "",
+) -> tuple[str, str]:
+    """根据业务系统与事件类型解析可点击直达链接 `(action_url, action_label)`。
+
+    若调用方显式传入 `action_url` / `action_label` 则优先保留（相对路径自动拼接 `MHERO_PUBLIC_BASE_URL`）；
+    若留空则按 `DEFAULT_ACTION_LINKS` 自动补齐，确保每条通知和待办均可一键直达对应业务页。
+    """
+    sid = normalize_system_id(system_id)
+    table = DEFAULT_ACTION_LINKS.get(sid) or {"default": ("/", "前往系统查看")}
+    ev = str(event_type or "").strip().lower()
+    rid = str(rule_id or "").strip().lower()
+    sc = str(scene or "").strip()
+
+    chosen: tuple[str, str] | None = None
+    if ev and ev in table:
+        chosen = table[ev]
+    elif rid and rid in table:
+        chosen = table[rid]
+    elif sid == "report" and (
+        ev.startswith("exemption")
+        or rid.startswith("report_exemption")
+        or any(k in sc for k in ("豁免", "修正", "剔除", "审批"))
+    ):
+        chosen = ("/report/admin/exemptions", "处理豁免申请")
+    elif sid == "groups":
+        if "pending_store" in ev or "unmapped" in ev or "待关联" in sc or "门店关联" in sc:
+            chosen = ("/segments/mappings?status=pending", "前往处理门店关联")
+        elif "segment" in ev or "分群" in sc:
+            chosen = ("/segments/segments", "查看门店分群")
+    elif sid == "cleaner":
+        if "weekly" in ev or "周报" in sc:
+            chosen = ("/timeout/weekly-reports", "查看拉群周报")
+        elif "timeout" in ev or "超时" in sc:
+            chosen = ("/timeout/timeout", "查看超时提醒统计")
+    elif sid == "nss":
+        if "weekly" in ev or "周报" in sc:
+            chosen = ("/nss/weekly-reports", "查看 NSS 周报")
+    elif sid == "accident":
+        if "report" in ev or "daily_summary" in ev or "日报" in sc:
+            chosen = ("/accident/reports", "下载事故车报表")
+
+    rel_path, default_label = chosen or table.get("default") or ("/", "前往系统查看")
+    eff_base = public_base_url(base_url)
+
+    raw_url = str(action_url or "").strip()
+    if raw_url.startswith(("http://", "https://")):
+        eff_url = raw_url
+    elif raw_url.startswith("/"):
+        eff_url = f"{eff_base}{raw_url}"
+    elif raw_url:
+        eff_url = f"{eff_base}/{raw_url.lstrip('/')}"
+    else:
+        eff_url = f"{eff_base}{rel_path}"
+
+    eff_label = str(action_label or "").strip() or default_label or "前往处理"
+    return eff_url, eff_label
+
+
+def _elements_have_action_button(node: Any) -> bool:
+    if isinstance(node, list):
+        return any(_elements_have_action_button(item) for item in node)
+    if not isinstance(node, dict):
+        return False
+    tag = str(node.get("tag") or "").strip().lower()
+    if tag == "button":
+        return True
+    if tag == "action":
+        acts = node.get("actions")
+        if isinstance(acts, list) and any(
+            isinstance(a, dict) and str(a.get("tag") or "").strip().lower() == "button"
+            for a in acts
+        ):
+            return True
+    for key in ("elements", "actions", "columns", "body", "card"):
+        sub = node.get(key)
+        if sub is not None and _elements_have_action_button(sub):
+            return True
+    return False
+
+
+def card_has_action_button(card: Any) -> bool:
+    """判断飞书交互卡片（兼容 Card JSON 1.0 / 2.0 及 webhook 封装）是否已包含操作按钮。"""
+    if not isinstance(card, dict):
+        return False
+    return _elements_have_action_button(card)
+
+
+def ensure_card_action_button(
+    card: dict[str, Any],
+    action_url: str,
+    action_label: str = "前往处理",
+) -> dict[str, Any]:
+    """确保飞书交互卡片底部带有可点击跳转按钮（已有按钮时原样保留，不覆写自定义按钮）。"""
+    out = copy.deepcopy(card) if isinstance(card, dict) else {}
+    url = str(action_url or "").strip()
+    label = str(action_label or "").strip() or "前往处理"
+    if not url:
+        return out
+
+    # 兼容 webhook 文本载荷 {"msg_type": "text", "content": {"text": "..."}}
+    if str(out.get("msg_type") or "").strip().lower() == "text" and isinstance(out.get("content"), dict):
+        out["content"]["text"] = ensure_text_action_link(str(out["content"].get("text") or ""), url, label)
+        return out
+
+    if card_has_action_button(out):
+        return out
+
+    target = out["card"] if isinstance(out.get("card"), dict) else out
+    if str(target.get("schema") or "").strip() == "2.0" and isinstance(target.get("body"), dict):
+        elems = target["body"].get("elements")
+        if not isinstance(elems, list):
+            elems = []
+            target["body"]["elements"] = elems
+        elems.append(
+            {
+                "tag": "button",
+                "type": "primary",
+                "text": {"tag": "plain_text", "content": label},
+                "behaviors": [{"type": "open_url", "default_url": url}],
+            }
+        )
+        return out
+
+    action_block = {
+        "tag": "action",
+        "actions": [
+            {
+                "tag": "button",
+                "type": "primary",
+                "text": {"tag": "plain_text", "content": label},
+                "url": url,
+            }
+        ],
+    }
+    elems = target.get("elements")
+    if not isinstance(elems, list):
+        target["elements"] = [action_block]
+        return out
+    if elems and isinstance(elems[-1], dict) and str(elems[-1].get("tag") or "").strip().lower() == "note":
+        elems.insert(len(elems) - 1, action_block)
+    else:
+        elems.append(action_block)
+    return out
+
+
+def ensure_text_action_link(
+    text: str,
+    action_url: str,
+    action_label: str = "前往处理",
+) -> str:
+    """确保纯文本消息或待办描述末尾附带可点击直达链接（若正文已含该链接则幂等不重复拼接）。"""
+    raw = str(text or "")
+    url = str(action_url or "").strip()
+    if not url or url in raw:
+        return raw
+    label = str(action_label or "").strip() or "前往处理"
+    suffix = f"{label}：{url}"
+    base = raw.rstrip()
+    return f"{base}\n{suffix}" if base else suffix
+
+
+def ensure_post_action_link(
+    post_obj: dict[str, Any],
+    action_url: str,
+    action_label: str = "前往处理",
+) -> dict[str, Any]:
+    """确保飞书富文本（post）消息附带超链接入口（若已包含该链接则幂等跳过）。"""
+    out = copy.deepcopy(post_obj) if isinstance(post_obj, dict) else {}
+    url = str(action_url or "").strip()
+    if not url:
+        return out
+    label = str(action_label or "").strip() or "前往处理"
+    container = out.get("post") if isinstance(out.get("post"), dict) else out
+    locale_block = container.get("zh_cn") if isinstance(container.get("zh_cn"), dict) else None
+    if locale_block is None:
+        for v in container.values():
+            if isinstance(v, dict) and isinstance(v.get("content"), list):
+                locale_block = v
+                break
+    if locale_block is None:
+        container["zh_cn"] = {
+            "title": "",
+            "content": [[{"tag": "a", "text": label, "href": url}]],
+        }
+        return out
+    content_rows = locale_block.get("content")
+    if not isinstance(content_rows, list):
+        content_rows = []
+        locale_block["content"] = content_rows
+    for row in content_rows:
+        if not isinstance(row, list):
+            continue
+        for seg in row:
+            if not isinstance(seg, dict):
+                continue
+            if url in str(seg.get("href") or "") or url in str(seg.get("text") or ""):
+                return out
+    content_rows.append([{"tag": "a", "text": label, "href": url}])
+    return out
+
+
+def ensure_todo_action_link(
+    todo_spec: dict[str, Any],
+    system_id: str,
+    *,
+    event_type: str = "",
+    action_url: str = "",
+    action_label: str = "",
+    rule_id: str = "",
+    scene: str = "",
+) -> dict[str, Any]:
+    """确保飞书待办载荷同时携带 origin.href 链接与 description 文本直达链接。"""
+    out = copy.deepcopy(todo_spec) if isinstance(todo_spec, dict) else {}
+    act = str(out.get("action") or "create").strip().lower()
+    if act in ("complete", "delete"):
+        return out
+
+    raw_url = str(out.get("action_url") or out.get("origin_url") or action_url or "").strip()
+    raw_lbl = str(out.get("action_label") or "").strip()
+    if not raw_lbl:
+        raw_ot = str(out.get("origin_title") or "").strip()
+        # 若调用方显式指定了自定义 origin_title，则优先保留；若仅为泛化默认且未指定链接，交由路由表补齐业务文案
+        if raw_ot and (raw_ot != "前往处理" or raw_url):
+            raw_lbl = raw_ot
+        elif action_label:
+            raw_lbl = str(action_label).strip()
+
+    eff_url, eff_label = resolve_action_link(
+        system_id or str(out.get("system") or out.get("origin_name") or ""),
+        event_type=str(out.get("event_type") or event_type or ""),
+        action_url=raw_url,
+        action_label=raw_lbl,
+        rule_id=rule_id,
+        scene=scene,
+    )
+    out["origin_url"] = eff_url
+    out["origin_title"] = eff_label
+    out["action_url"] = eff_url
+    out["action_label"] = eff_label
+    if not str(out.get("origin_name") or "").strip():
+        out["origin_name"] = get_system_spec(system_id)["name"]
+    out["description"] = ensure_text_action_link(str(out.get("description") or ""), eff_url, eff_label)
+    return out
+
+
+_REMOVED_GROUP_RULE_IDS = frozenset({
+    "groups_unassigned_alert",
+    "unassigned_group_detected",
+    "pending_groups",
+})
+_REMOVED_GROUP_KEYWORDS = (
+    "未归属门店客户群",
+    "指派未归属门店客户群",
+    "待指派归属门店的客户群",
+    "待指派客户群",
+    "客户群待指派门店",
+    "客户群归属指派",
+    "认领未归属",
+)
+
+
+def is_removed_group_assign_rule(rule: Any, *, system_id: str = "") -> bool:
+    """判断规则是否属于已彻底下线的「未归属客户群归属指派」历史规则（严禁继续触发或展示）。"""
+    if not isinstance(rule, dict):
+        return False
+    sid = normalize_system_id(system_id) if system_id else ""
+    if sid and sid != "groups":
+        return False
+    rid = str(rule.get("id") or "").strip().lower()
+    trig = str(rule.get("trigger_type") or "").strip().lower()
+    if rid in _REMOVED_GROUP_RULE_IDS or trig in _REMOVED_GROUP_RULE_IDS:
+        return True
+    if "unassigned_group" in rid or "unassigned_group" in trig or "pending_group" in rid or "pending_group" in trig:
+        return True
+    joined = " ".join(
+        str(rule.get(k) or "")
+        for k in ("name", "title_template", "body_template", "todo_summary_template")
+    )
+    if any(kw in joined for kw in _REMOVED_GROUP_KEYWORDS):
+        return True
+    if "客户群" in joined and any(kw in joined for kw in ("未归属", "待归属", "待指派", "归属指派", "指派门店")):
+        return True
+    return False
 
 
 # --------------------------------------------------------------------------- 8 大业务系统通知规范目录
@@ -1032,22 +1397,6 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
         ],
         "triggers": [
             {
-                "key": "unassigned_group_detected",
-                "label": "存在待指派归属门店的客户群",
-                "desc": "数据更新后发现未归属标准售后门店的客户群数量达到阈值时触发",
-                "param_key": "threshold",
-                "param_label": "待归属群数阈值",
-                "param_type": "number",
-                "param_default": 1,
-                "default_title_template": "客户群待指派门店提醒（{待归属群数} 个）",
-                "default_body_template": (
-                    "**待指派客户群**：{待归属群数} 个\n"
-                    "**示例群名**：{示例群名称}\n"
-                    "请前往企业微信管理完成客户群的门店归属指派。"
-                ),
-                "default_todo_template": "指派未归属门店客户群（共{待归属群数}个）",
-            },
-            {
                 "key": "unmapped_store_detected",
                 "label": "出现新增待关联原始门店名称",
                 "desc": "导入或同步后存在尚未关联至在网标准门店的门店名称时触发",
@@ -1081,35 +1430,12 @@ SYSTEM_CATALOG: dict[str, dict[str, Any]] = {
             },
         ],
         "variables": [
-            {"key": "待归属群数", "sample": "4", "aliases": ["unassigned_count"]},
-            {"key": "示例群名称", "sample": "猛士车友专属服务群", "aliases": ["sample_group_name"]},
-            {"key": "待归并数", "sample": "2", "aliases": ["unmapped_count"]},
+            {"key": "待归并数", "sample": "2", "aliases": ["unmapped_count", "pending_count"]},
             {"key": "示例门店名称", "sample": "武汉猛士体验店", "aliases": ["sample_store_name"]},
             {"key": "分群名称", "sample": "华中重点直营店", "aliases": ["segment_name"]},
             {"key": "操作人", "sample": "张督导", "aliases": ["actor"]},
         ],
         "default_rules": [
-            {
-                "id": "groups_unassigned_alert",
-                "name": "未归属门店客户群认领提醒",
-                "enabled": True,
-                "is_builtin": True,
-                "trigger_type": "unassigned_group_detected",
-                "trigger_params": {"threshold": 1},
-                "delivery_mode": "both",
-                "msg_format": "card",
-                "recipient_roles": ["supervisor", "admin"],
-                "custom_recipients": [],
-                "group_target": "",
-                "title_template": "客户群待指派门店提醒（{待归属群数} 个）",
-                "body_template": (
-                    "**待指派客户群**：{待归属群数} 个\n"
-                    "**示例群名**：{示例群名称}\n"
-                    "请前往企业微信管理完成客户群的门店归属指派。"
-                ),
-                "todo_summary_template": "指派未归属门店客户群（共{待归属群数}个）",
-                "todo_due_time": "18:00",
-            },
             {
                 "id": "groups_unmapped_store_alert",
                 "name": "新增待关联门店记录提醒",
@@ -1407,6 +1733,8 @@ def validate_notify_rule_payload(
     """保存通知规则前的完整业务校验（名称、模板非空、占位符语法与变量、待办时刻、自定义手机号）。"""
     if not isinstance(payload, dict):
         return ["提交的数据格式无效"]
+    if is_removed_group_assign_rule(payload, system_id=system_id):
+        return ["客户群归属指派通知规则已下线，请改用门店关联或门店分群通知规则"]
     errors: list[str] = []
     name = str(payload.get("name") or "").strip()
     if not name:
@@ -1684,6 +2012,8 @@ class NotifyConfigStore:
         ordered_custom: list[dict[str, Any]] = []
         for item in raw_rules:
             if not isinstance(item, dict):
+                continue
+            if is_removed_group_assign_rule(item, system_id=self.system_id):
                 continue
             norm = _upgrade_legacy_placeholder_rule(
                 normalize_notify_rule(item, system_id=self.system_id),
@@ -2078,6 +2408,9 @@ class HeroClawClient:
         sub_type: str = "text",
         scene: str = "",
         rule_id: str = "",
+        event_type: str = "",
+        action_url: str = "",
+        action_label: str = "",
         open_id: str = "",
         phone: str = "",
         chat_id: str = "",
@@ -2091,6 +2424,7 @@ class HeroClawClient:
         title: str = "",
         text: str = "",
         card: dict[str, Any] | None = None,
+        post: dict[str, Any] | None = None,
         file_path: str | Path | None = None,
         file_name: str = "",
         file_bytes: bytes | None = None,
@@ -2098,16 +2432,39 @@ class HeroClawClient:
         dry_run: bool = False,
         event_uid: str = "",
     ) -> dict[str, Any]:
-        """调用 HeroClaw 统一发送接口 `/api/v1/notify/send`。"""
+        """调用 HeroClaw 统一发送接口 `/api/v1/notify/send`（自动补齐全链路可点击跳转按钮/链接）。"""
         ctx = current_heroclaw_context()
         eff_scene = str(scene or ctx.get("scene") or "").strip()
         eff_rule_id = str(rule_id or ctx.get("rule_id") or "").strip()
+        eff_event_type = str(event_type or ctx.get("event_type") or "").strip()
+        raw_action_url = str(action_url or ctx.get("action_url") or "").strip()
+        raw_action_label = str(action_label or ctx.get("action_label") or "").strip()
+        if not raw_action_url and isinstance(todo, dict):
+            raw_action_url = str(todo.get("action_url") or todo.get("origin_url") or "").strip()
+        if not raw_action_label and isinstance(todo, dict):
+            t_lbl = str(todo.get("action_label") or "").strip()
+            t_ot = str(todo.get("origin_title") or "").strip()
+            raw_action_label = t_lbl or (t_ot if (t_ot and (t_ot != "前往处理" or raw_action_url)) else "")
+        eff_url, eff_label = resolve_action_link(
+            self.system_id,
+            eff_event_type,
+            action_url=raw_action_url,
+            action_label=raw_action_label,
+            rule_id=eff_rule_id,
+            scene=eff_scene,
+        )
+
         eff_recip_name = str(recipient_name or ctx.get("recipient_name") or "").strip()
         eff_recip_role = str(recipient_role or ctx.get("recipient_role") or "").strip()
         eff_region = str(region or ctx.get("region") or "").strip()
         eff_store_code = str(store_code or ctx.get("store_code") or "").strip()
         eff_store_name = str(store_name or ctx.get("store_name") or "").strip()
         eff_biz_key = str(biz_key or ctx.get("biz_key") or "").strip()
+
+        eff_text = str(text or "")
+        if channel in ("notify", "both") and sub_type in ("text", "chat_text") and card is None and post is None and file_path is None and file_bytes is None:
+            eff_text = ensure_text_action_link(eff_text, eff_url, eff_label)
+
         payload: dict[str, Any] = {
             "system_id": self.system_id,
             "system_name": self.system_name,
@@ -2115,6 +2472,9 @@ class HeroClawClient:
             "sub_type": sub_type,
             "scene": eff_scene,
             "rule_id": eff_rule_id,
+            "event_type": eff_event_type,
+            "action_url": eff_url,
+            "action_label": eff_label,
             "open_id": str(open_id or "").strip(),
             "phone": normalize_mobile(phone),
             "chat_id": str(chat_id or "").strip(),
@@ -2126,12 +2486,14 @@ class HeroClawClient:
             "store_name": eff_store_name,
             "biz_key": eff_biz_key,
             "title": str(title or "").strip(),
-            "text": str(text or ""),
+            "text": eff_text,
             "dry_run": bool(dry_run),
             "event_uid": str(event_uid or "").strip(),
         }
         if card is not None:
-            payload["card"] = card
+            payload["card"] = ensure_card_action_button(card, eff_url, eff_label)
+        if post is not None:
+            payload["post"] = ensure_post_action_link(post, eff_url, eff_label)
         if file_path is not None:
             p = Path(file_path)
             payload["file_name"] = file_name or p.name
@@ -2140,7 +2502,15 @@ class HeroClawClient:
             payload["file_name"] = file_name or "report.xlsx"
             payload["file_b64"] = base64.b64encode(file_bytes).decode("ascii")
         if todo is not None:
-            payload["todo"] = todo
+            payload["todo"] = ensure_todo_action_link(
+                todo,
+                self.system_id,
+                event_type=eff_event_type,
+                action_url=eff_url,
+                action_label=eff_label,
+                rule_id=eff_rule_id,
+                scene=eff_scene,
+            )
         return self._request("POST", "/api/v1/notify/send", payload, timeout=60.0 if "file_b64" in payload else self.timeout)
 
     def send_text(
@@ -2151,6 +2521,9 @@ class HeroClawClient:
         phone: str = "",
         scene: str = "",
         rule_id: str = "",
+        event_type: str = "",
+        action_url: str = "",
+        action_label: str = "",
         title: str = "",
         recipient_name: str = "",
         recipient_role: str = "",
@@ -2165,6 +2538,9 @@ class HeroClawClient:
             sub_type="text",
             scene=scene,
             rule_id=rule_id,
+            event_type=event_type,
+            action_url=action_url,
+            action_label=action_label,
             open_id=open_id,
             phone=phone,
             recipient_name=recipient_name,
@@ -2186,6 +2562,9 @@ class HeroClawClient:
         phone: str = "",
         scene: str = "",
         rule_id: str = "",
+        event_type: str = "",
+        action_url: str = "",
+        action_label: str = "",
         title: str = "",
         recipient_name: str = "",
         recipient_role: str = "",
@@ -2200,6 +2579,9 @@ class HeroClawClient:
             sub_type="interactive",
             scene=scene,
             rule_id=rule_id,
+            event_type=event_type,
+            action_url=action_url,
+            action_label=action_label,
             open_id=open_id,
             phone=phone,
             recipient_name=recipient_name,
@@ -2220,6 +2602,9 @@ class HeroClawClient:
         *,
         scene: str = "",
         rule_id: str = "",
+        event_type: str = "",
+        action_url: str = "",
+        action_label: str = "",
         recipient_name: str = "",
         recipient_role: str = "",
         region: str = "",
@@ -2232,6 +2617,9 @@ class HeroClawClient:
             sub_type="file",
             scene=scene or "报表附件下发",
             rule_id=rule_id,
+            event_type=event_type,
+            action_url=action_url,
+            action_label=action_label,
             open_id=open_id,
             recipient_name=recipient_name,
             recipient_role=recipient_role,
@@ -2250,6 +2638,9 @@ class HeroClawClient:
         *,
         scene: str = "",
         rule_id: str = "",
+        event_type: str = "",
+        action_url: str = "",
+        action_label: str = "",
         title: str = "",
         biz_key: str = "",
     ) -> dict[str, Any]:
@@ -2258,6 +2649,9 @@ class HeroClawClient:
             sub_type="chat_text",
             scene=scene,
             rule_id=rule_id,
+            event_type=event_type,
+            action_url=action_url,
+            action_label=action_label,
             chat_id=chat_id,
             recipient_name="飞书群组",
             recipient_role="group",
@@ -2273,6 +2667,9 @@ class HeroClawClient:
         *,
         scene: str = "",
         rule_id: str = "",
+        event_type: str = "",
+        action_url: str = "",
+        action_label: str = "",
         title: str = "",
         biz_key: str = "",
     ) -> dict[str, Any]:
@@ -2281,6 +2678,9 @@ class HeroClawClient:
             sub_type="chat_card",
             scene=scene,
             rule_id=rule_id,
+            event_type=event_type,
+            action_url=action_url,
+            action_label=action_label,
             chat_id=chat_id,
             recipient_name="飞书群组",
             recipient_role="group",
@@ -2296,6 +2696,9 @@ class HeroClawClient:
         *,
         scene: str = "",
         rule_id: str = "",
+        event_type: str = "",
+        action_url: str = "",
+        action_label: str = "",
         title: str = "",
         biz_key: str = "",
     ) -> dict[str, Any]:
@@ -2305,6 +2708,9 @@ class HeroClawClient:
             sub_type="webhook",
             scene=scene,
             rule_id=rule_id,
+            event_type=event_type,
+            action_url=action_url,
+            action_label=action_label,
             webhook_url=webhook_url,
             recipient_name="飞书群组机器人",
             recipient_role="group",
@@ -2343,6 +2749,9 @@ class HeroClawClient:
         origin_name: str = "",
         origin_url: str = "",
         origin_title: str = "前往处理",
+        action_url: str = "",
+        action_label: str = "",
+        event_type: str = "",
         dedup_key: str = "",
         mode: int = 2,
         reminder_minutes: int | None = None,
@@ -2372,11 +2781,18 @@ class HeroClawClient:
             )
         due_val = due_at.isoformat() if hasattr(due_at, "isoformat") else (str(due_at) if due_at is not None else "")
         first_oid = next((str(x).strip() for x in assignee_open_ids if str(x).strip()), "")
+        eff_action_url = str(action_url or origin_url or "").strip()
+        eff_action_label = str(action_label or "").strip()
+        if not eff_action_label and origin_title and (origin_title != "前往处理" or eff_action_url):
+            eff_action_label = str(origin_title).strip()
         return self.send(
             channel="todo",
             sub_type=f"todo_{action}",
             scene=scene or origin_name or self.system_name,
             rule_id=rule_id,
+            event_type=event_type,
+            action_url=eff_action_url,
+            action_label=eff_action_label,
             open_id=first_oid,
             recipient_name=recipient_name,
             recipient_role=recipient_role,
@@ -2397,8 +2813,11 @@ class HeroClawClient:
                 "due_at": due_val,
                 "is_all_day": bool(is_all_day),
                 "origin_name": origin_name or self.system_name,
-                "origin_url": origin_url,
-                "origin_title": origin_title,
+                "origin_url": eff_action_url,
+                "origin_title": eff_action_label or origin_title,
+                "action_url": eff_action_url,
+                "action_label": eff_action_label,
+                "event_type": event_type,
                 "system": self.system_id,
                 "dedup_key": dedup_key,
                 "mode": int(mode),
@@ -2695,10 +3114,24 @@ def dispatch_rule_to_recipients(
     fallback_send_notify: Callable[[dict[str, Any], str, str, dict[str, Any] | None], Any] | None = None,
     todo_client: Any | None = None,
     origin_url: str = "",
+    action_url: str = "",
+    action_label: str = "",
+    event_type: str = "",
     biz_key: str = "",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """按一条已配置的通知规则（模板、接收角色、额外指定人员、发送方式 notify/todo/both）统一执行投递。"""
+    if is_removed_group_assign_rule(rule, system_id=store.system_id):
+        return {
+            "ok": True,
+            "rule_id": str(rule.get("id") or ""),
+            "delivery_mode": str(rule.get("delivery_mode") or "notify"),
+            "targets": 0,
+            "notify_sent": 0,
+            "todo_sent": 0,
+            "errors": [],
+        }
+
     hc = client or HeroClawClient(store.system_id)
     spec = store.spec()
     delivery_mode = str(rule.get("delivery_mode") or "notify")
@@ -2706,11 +3139,28 @@ def dispatch_rule_to_recipients(
     do_todo = delivery_mode in ("todo", "both")
     allowed_roles = set(rule.get("recipient_roles") or [])
 
+    eff_event_type = str(event_type or rule.get("trigger_type") or "").strip()
+    eff_url, eff_label = resolve_action_link(
+        store.system_id,
+        eff_event_type,
+        action_url=action_url or origin_url,
+        action_label=action_label,
+        rule_id=str(rule.get("id") or ""),
+        scene=str(rule.get("name") or ""),
+    )
+
     title = render_template_text(rule.get("title_template", ""), context, system_id=store.system_id)
     body = render_template_text(rule.get("body_template", ""), context, system_id=store.system_id)
+    body_with_link = ensure_text_action_link(body, eff_url, eff_label)
     todo_summary = render_template_text(rule.get("todo_summary_template", ""), context, system_id=store.system_id)
     card_obj = (
-        build_simple_feishu_card(title, body, footer=f"{spec['name']} · HeroClaw")
+        build_simple_feishu_card(
+            title,
+            body,
+            footer=f"{spec['name']} · HeroClaw",
+            action_url=eff_url,
+            action_label=eff_label,
+        )
         if rule.get("msg_format") == "card"
         else None
     )
@@ -2805,10 +3255,14 @@ def dispatch_rule_to_recipients(
                     todo_payload = {
                         "action": "upsert",
                         "summary": todo_summary,
-                        "description": body,
+                        "description": body_with_link,
                         "due_at": due_at,
                         "origin_name": spec["name"],
-                        "origin_url": origin_url,
+                        "origin_url": eff_url,
+                        "origin_title": eff_label,
+                        "action_url": eff_url,
+                        "action_label": eff_label,
+                        "event_type": eff_event_type,
                         "system": store.system_id,
                         "dedup_key": f"{rule['id']}:{biz_key or today_str}:{tgt['open_id'] or tgt['phone']}",
                     }
@@ -2817,6 +3271,9 @@ def dispatch_rule_to_recipients(
                     sub_type=sub_t,
                     scene=rule["name"],
                     rule_id=rule["id"],
+                    event_type=eff_event_type,
+                    action_url=eff_url,
+                    action_label=eff_label,
                     open_id=tgt["open_id"],
                     phone=tgt["phone"],
                     chat_id=tgt["chat_id"],
@@ -2828,7 +3285,7 @@ def dispatch_rule_to_recipients(
                     store_name=store_name_val,
                     biz_key=biz_key,
                     title=title,
-                    text=body,
+                    text=body_with_link if card_obj is None else body,
                     card=card_obj,
                     todo=todo_payload,
                     dry_run=dry_run,
@@ -2854,7 +3311,7 @@ def dispatch_rule_to_recipients(
             continue
         if do_notify and fallback_send_notify is not None:
             try:
-                fallback_send_notify(tgt, title, body, card_obj)
+                fallback_send_notify(tgt, title, body_with_link if card_obj is None else body, card_obj)
                 notify_sent += 1
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
@@ -2864,10 +3321,11 @@ def dispatch_rule_to_recipients(
                     "",
                     summary=todo_summary,
                     assignee_open_ids=[tgt["open_id"]],
-                    description=body,
+                    description=body_with_link,
                     due_at=due_at,
                     origin_name=spec["name"],
-                    origin_url=origin_url,
+                    origin_url=eff_url,
+                    origin_title=eff_label,
                     system=store.system_id,
                     dedup_key=f"{rule['id']}:{biz_key or today_str}:{tgt['open_id']}",
                 )

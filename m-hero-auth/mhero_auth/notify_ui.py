@@ -28,6 +28,7 @@ from .heroclaw import (
     load_staff_directory_options,
     normalize_mobile,
     render_template_text,
+    resolve_action_link,
     resolve_display_name,
     safe_json_for_subfilter,
     sample_context_for_system,
@@ -297,8 +298,21 @@ def handle_test_rule(
     body = render_template_text(rule.get("body_template", ""), ctx, system_id=store.system_id)
     todo_summary = render_template_text(rule.get("todo_summary_template", ""), ctx, system_id=store.system_id)
     mode = str(rule.get("delivery_mode") or "notify")
+    trig_type = str(rule.get("trigger_type") or "").strip()
+    eff_url, eff_label = resolve_action_link(
+        store.system_id,
+        trig_type,
+        rule_id=str(rule.get("id") or ""),
+        scene=str(rule.get("name") or ""),
+    )
     card = (
-        build_simple_feishu_card(title, body, footer=f"{spec['name']} · 测试通知")
+        build_simple_feishu_card(
+            title,
+            body,
+            footer=f"{spec['name']} · 测试通知",
+            action_url=eff_url,
+            action_label=eff_label,
+        )
         if rule.get("msg_format") == "card"
         else None
     )
@@ -316,6 +330,11 @@ def handle_test_rule(
                     "description": body,
                     "due_at": f"{today_str} {due_time}:00",
                     "origin_name": spec["name"],
+                    "origin_url": eff_url,
+                    "origin_title": eff_label,
+                    "action_url": eff_url,
+                    "action_label": eff_label,
+                    "event_type": trig_type,
                     "system": store.system_id,
                 }
                 if test_open_id:
@@ -325,6 +344,9 @@ def handle_test_rule(
                 sub_type="interactive" if card else "text",
                 scene=f"{rule['name']}（测试）",
                 rule_id=rule["id"],
+                event_type=trig_type,
+                action_url=eff_url,
+                action_label=eff_label,
                 open_id=test_open_id,
                 phone="" if test_open_id else phone,
                 recipient_name=recip_name,
@@ -626,7 +648,7 @@ def render_notify_management_panel(
         ch = "飞书待办" if item.get("channel") == "todo" else "飞书通知"
         ch_cls = "hc-tag-todo" if item.get("channel") == "todo" else "hc-tag-notify"
         st = str(item.get("status") or "")
-        st_lbl = {"sent": "已发送", "completed": "已完成闭环", "failed": "发送失败", "dry_run": "演练记录"}.get(st, st or "已记录")
+        st_lbl = {"sent": "已发送", "completed": "已完成闭环", "cancelled": "已取消", "failed": "发送失败", "dry_run": "演练记录"}.get(st, st or "已记录")
         st_cls = "hc-tag-on" if st in ("sent", "completed") else "hc-tag-off"
         log_rows_html.append(
             "<tr>"
@@ -1658,7 +1680,7 @@ _PANEL_JS = r"""
       var box = document.getElementById('hc-recent-logs-box');
       var logs = cfg.recent_logs || [];
       if (box && logs.length) {
-        var stMap = { sent: '已发送', completed: '已完成闭环', failed: '发送失败', dry_run: '演练记录' };
+        var stMap = { sent: '已发送', completed: '已完成闭环', cancelled: '已取消', failed: '发送失败', dry_run: '演练记录' };
         var rows = logs.map(function(it){
           var isTodo = it.channel === 'todo';
           var ch = isTodo ? '飞书待办' : '飞书通知';
