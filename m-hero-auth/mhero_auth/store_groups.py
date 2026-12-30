@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
 
-from .privacy import mask_phone
+from .privacy import mask_phone, mask_sensitive_text
 
 DEFAULT_EXPORT_PATH = "/home/ubuntu/m-hero-run/data/store-groups/store_groups.json"
 DEFAULT_GROUPS_DB_PATH = "/home/ubuntu/m-hero-run/data/store-groups/store_groups.sqlite3"
@@ -31,6 +31,30 @@ HTTP_TTL_SECONDS = 15.0
 _LOCAL_DEV_HOSTS = frozenset({"127.0.0.1", "localhost", "testserver", "::1"})
 _URL_DISABLED_VALUES = frozenset({"0", "false", "off", "no", "none"})
 _SQLITE_CHUNK_SIZE = 400
+
+STORE_SYSTEM_ROUTES: tuple[tuple[str, str, str, str, int], ...] = (
+    ("groups", "门店总档案", "总档案", "/segments/stores/{code}", 9016),
+    ("contacts", "猛士联络人", "联络人", "/contacts/stores/{code}", 9015),
+    ("cleaner", "企业微信管理", "企业微信", "/timeout/stores/{code}", 5001),
+    ("report", "区域报表", "区域报表", "/report/stores/{code}", 9013),
+    ("nss", "NSS 问卷提醒", "NSS 回访", "/nss/stores/{code}", 9005),
+    ("accident", "事故车提醒", "事故车", "/accident/stores/{code}", 9000),
+    ("vip", "VIP 保养提醒", "VIP 保养", "/vip/stores/{code}", 9002),
+)
+
+_STORE_SYSTEM_ROUTE_MAP: dict[str, tuple[str, str, str, str, int]] = {
+    row[0]: row for row in STORE_SYSTEM_ROUTES
+}
+
+_STORE_SYSTEM_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "groups": ("MHERO_GROUPS_URL",),
+    "contacts": ("MHERO_CONTACTS_URL",),
+    "cleaner": ("MHERO_CLEANER_URL", "MHERO_TIMEOUT_URL"),
+    "report": ("MHERO_REPORT_URL", "MHERO_REPORTDB_URL"),
+    "nss": ("MHERO_NSS_URL",),
+    "accident": ("MHERO_ACCIDENT_URL",),
+    "vip": ("MHERO_VIP_URL",),
+}
 
 STANDARD_REGIONS = (
     "华北区",
@@ -128,34 +152,154 @@ def reset_cache() -> None:
         _clear_cache_locked()
 
 
+def _extract_supervisor_name(item: dict[str, Any]) -> str:
+    direct = str(item.get("supervisor_name") or "").strip()
+    if direct:
+        return mask_sensitive_text(direct)
+    sup = item.get("supervisor")
+    if isinstance(sup, dict):
+        return mask_sensitive_text(str(sup.get("name") or "").strip())
+    if isinstance(sup, str):
+        return mask_sensitive_text(sup.strip())
+    return ""
+
+
+def _extract_service_manager_names(item: dict[str, Any]) -> list[str]:
+    raw_names = item.get("service_manager_names")
+    if isinstance(raw_names, list):
+        out = [mask_sensitive_text(str(x or "").strip()) for x in raw_names if str(x or "").strip()]
+        if out:
+            return out
+    raw_mgrs = item.get("service_managers")
+    if isinstance(raw_mgrs, list):
+        out = []
+        for m in raw_mgrs:
+            if isinstance(m, dict):
+                nm = mask_sensitive_text(str(m.get("name") or "").strip())
+                if nm and nm not in out:
+                    out.append(nm)
+            elif isinstance(m, str) and m.strip():
+                nm = mask_sensitive_text(m.strip())
+                if nm and nm not in out:
+                    out.append(nm)
+        if out:
+            return out
+    raw_json = item.get("service_managers_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                out = []
+                for m in parsed:
+                    if isinstance(m, dict):
+                        nm = mask_sensitive_text(str(m.get("name") or "").strip())
+                        if nm and nm not in out:
+                            out.append(nm)
+                    elif isinstance(m, str) and m.strip():
+                        nm = mask_sensitive_text(m.strip())
+                        if nm and nm not in out:
+                            out.append(nm)
+                return out
+        except ValueError:
+            pass
+    return []
+
+
+def _normalize_store_record(item: dict[str, Any]) -> dict[str, Any]:
+    code = str(item.get("code") or "").strip().upper()
+    name = mask_sensitive_text(str(item.get("name") or "").strip())
+    legacy_code = str(item.get("legacy_code") or "").strip().upper()
+    legacy_name = mask_sensitive_text(str(item.get("legacy_name") or "").strip())
+    store_status = str(item.get("store_status") or item.get("status") or "active").strip() or "active"
+    if store_status == "mapped":
+        store_status = "active"
+    aliases = [
+        str(a or "").strip()
+        for a in (item.get("aliases") or [])
+        if str(a or "").strip()
+    ]
+    segments = [
+        str(s or "").strip()
+        for s in (item.get("segments") or [])
+        if str(s or "").strip()
+    ]
+    return {
+        **item,
+        "code": code,
+        "name": name,
+        "region": normalize_region(item.get("region")),
+        "province": str(item.get("province") or "").strip(),
+        "city": str(item.get("city") or "").strip(),
+        "district": str(item.get("district") or "").strip(),
+        "status": store_status,
+        "store_type": str(item.get("store_type") or "").strip(),
+        "store_func": str(item.get("store_func") or "").strip(),
+        "full_name": mask_sensitive_text(str(item.get("full_name") or "").strip()),
+        "address": mask_sensitive_text(str(item.get("address") or "").strip()),
+        "email": str(item.get("email") or "").strip(),
+        "joined_at": str(item.get("joined_at") or "").strip(),
+        "supervisor_name": _extract_supervisor_name(item),
+        "service_manager_names": _extract_service_manager_names(item),
+        "feishu_ready": bool(item.get("feishu_ready")),
+        "tech_support": mask_sensitive_text(str(item.get("tech_support") or "").strip()),
+        "tech_director": mask_sensitive_text(str(item.get("tech_director") or "").strip()),
+        "tech_region": str(item.get("tech_region") or "").strip(),
+        "legacy_code": legacy_code,
+        "legacy_name": legacy_name,
+        "note": mask_sensitive_text(str(item.get("note") or "").strip()),
+        "retired_at": str(item.get("retired_at") or "").strip(),
+        "retired_reason": mask_sensitive_text(str(item.get("retired_reason") or "").strip()),
+        "aliases": aliases,
+        "segments": segments,
+    }
+
+
 def _rebuild_indexes(payload: dict[str, Any]) -> dict[str, Any]:
     stores = payload.get("stores") or []
     by_code: dict[str, dict[str, Any]] = {}
+    by_code_upper: dict[str, dict[str, Any]] = {}
     by_name: dict[str, dict[str, Any]] = {}
     by_norm: dict[str, dict[str, Any]] = {}
+    by_legacy_code: dict[str, dict[str, Any]] = {}
+    by_legacy_name: dict[str, dict[str, Any]] = {}
+    by_legacy_norm: dict[str, dict[str, Any]] = {}
     by_alias: dict[str, dict[str, Any]] = {}
     by_alias_norm: dict[str, dict[str, Any]] = {}
 
     for item in stores:
         if not isinstance(item, dict):
             continue
-        code = str(item.get("code") or "").strip()
-        name = str(item.get("name") or "").strip()
-        if not code:
+        raw_code = str(item.get("code") or "").strip()
+        if not raw_code:
             continue
-        st = {
-            **item,
-            "code": code,
-            "name": name,
-            "region": normalize_region(item.get("region")),
-        }
+        st = _normalize_store_record(item)
+        code = st["code"]
+        name = st["name"]
+        by_code[raw_code] = st
         by_code[code] = st
+        by_code_upper[code.upper()] = st
         if name:
             by_name[name] = st
             nk = normalize_store_name(name)
             if nk:
                 by_norm[nk] = st
-        for alias in item.get("aliases") or []:
+        full_name = st.get("full_name") or ""
+        if full_name:
+            by_alias.setdefault(full_name, st)
+            fn = normalize_store_name(full_name)
+            if fn:
+                by_alias_norm.setdefault(fn, st)
+        lcode = st.get("legacy_code") or ""
+        if lcode:
+            by_legacy_code.setdefault(lcode, st)
+            by_legacy_code.setdefault(lcode.upper(), st)
+        lname = st.get("legacy_name") or ""
+        if lname:
+            by_legacy_name.setdefault(lname, st)
+            ln = normalize_store_name(lname)
+            if ln:
+                by_legacy_norm.setdefault(ln, st)
+        for alias in st.get("aliases") or []:
             al = str(alias or "").strip()
             if not al:
                 continue
@@ -182,6 +326,7 @@ def _rebuild_indexes(payload: dict[str, Any]) -> dict[str, Any]:
             rc = str(rec.get("raw_code") or "").strip()
             if rc and rc not in code_mappings:
                 code_mappings[rc] = rec
+                code_mappings.setdefault(rc.upper(), rec)
 
     seg_by_slug: dict[str, dict[str, Any]] = {}
     for seg in payload.get("segments") or []:
@@ -192,8 +337,12 @@ def _rebuild_indexes(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "by_code": by_code,
+        "by_code_upper": by_code_upper,
         "by_name": by_name,
         "by_norm": by_norm,
+        "by_legacy_code": by_legacy_code,
+        "by_legacy_name": by_legacy_name,
+        "by_legacy_norm": by_legacy_norm,
         "by_alias": by_alias,
         "by_alias_norm": by_alias_norm,
         "raw_mappings": raw_mappings,
@@ -294,26 +443,44 @@ def _store_hit(st: dict[str, Any]) -> dict[str, Any]:
         "name": str(st.get("name") or ""),
         "region": normalize_region(st.get("region")),
         "status": "mapped",
+        "store_status": str(st.get("status") or "active"),
+        "store_type": str(st.get("store_type") or ""),
+        "store_func": str(st.get("store_func") or ""),
+        "full_name": str(st.get("full_name") or ""),
+        "address": str(st.get("address") or ""),
+        "email": str(st.get("email") or ""),
+        "joined_at": str(st.get("joined_at") or ""),
+        "supervisor_name": str(st.get("supervisor_name") or ""),
+        "service_manager_names": list(st.get("service_manager_names") or []),
+        "tech_support": str(st.get("tech_support") or ""),
+        "tech_director": str(st.get("tech_director") or ""),
+        "tech_region": str(st.get("tech_region") or ""),
+        "legacy_code": str(st.get("legacy_code") or ""),
+        "legacy_name": str(st.get("legacy_name") or ""),
+        "province": str(st.get("province") or ""),
+        "city": str(st.get("city") or ""),
+        "district": str(st.get("district") or ""),
     }
 
 
 def resolve_store(raw_name_or_code: str | None) -> dict[str, Any] | None:
-    """将任意原始门店名、别名或店编码实时解析为标准门店或状态。
+    """将任意原始门店名、原代码、原门店名称、别名或店编码实时解析为标准门店或状态。
 
     匹配顺序：
-    1. `stores[].code`
-    2. `stores[].name`
-    3. `normalize_store_name(stores[].name)`
-    4. `stores[].aliases`（原值优先，其次 normalize）
+    1. `stores[].code`（原值与大写）
+    2. `stores[].name` 与 `normalize_store_name(stores[].name)`
+    3. `stores[].legacy_code`（原值与大写）与 `stores[].legacy_name`（原值与 normalize）
+    4. `stores[].aliases`（原值与 normalize，含 `full_name`）
     5. `store_mappings`（原值 `raw_name`，其次 normalize，其次 `raw_code`）
 
-    命中标准店或 `status == 'mapped'` 返回 `{"code", "name", "region", "status": "mapped"}`；
+    命中标准店或 `status == 'mapped'` 返回含 `"status": "mapped"` 及门店扩展字段的字典；
     命中 `pending` / `non_store` 返回 `{"code": "", "name": "", "region": "", "status": status}`；
     未命中返回 `None`。
     """
     key = str(raw_name_or_code or "").strip()
     if not key:
         return None
+    key_u = key.upper()
     with _LOCK:
         snap = load_snapshot()
         idx = _CACHE_INDEXES if snap else {}
@@ -321,16 +488,27 @@ def resolve_store(raw_name_or_code: str | None) -> dict[str, Any] | None:
             return None
 
         by_code = idx["by_code"]
+        by_code_upper = idx["by_code_upper"]
         # 1) stores[].code
         if key in by_code:
             return _store_hit(by_code[key])
-        # 2) stores[].name
+        if key_u in by_code_upper:
+            return _store_hit(by_code_upper[key_u])
+        # 2) stores[].name & normalize(stores[].name)
         if key in idx["by_name"]:
             return _store_hit(idx["by_name"][key])
-        # 3) normalize(stores[].name)
         nk = normalize_store_name(key)
         if nk and nk in idx["by_norm"]:
             return _store_hit(idx["by_norm"][nk])
+        # 3) stores[].legacy_code & stores[].legacy_name
+        if key in idx["by_legacy_code"]:
+            return _store_hit(idx["by_legacy_code"][key])
+        if key_u in idx["by_legacy_code"]:
+            return _store_hit(idx["by_legacy_code"][key_u])
+        if key in idx["by_legacy_name"]:
+            return _store_hit(idx["by_legacy_name"][key])
+        if nk and nk in idx["by_legacy_norm"]:
+            return _store_hit(idx["by_legacy_norm"][nk])
         # 4) stores[].aliases（原值与 normalize）
         if key in idx["by_alias"]:
             return _store_hit(idx["by_alias"][key])
@@ -341,19 +519,23 @@ def resolve_store(raw_name_or_code: str | None) -> dict[str, Any] | None:
             idx["raw_mappings"].get(key)
             or (idx["norm_mappings"].get(nk) if nk else None)
             or idx["code_mappings"].get(key)
+            or idx["code_mappings"].get(key_u)
         )
         if isinstance(mp, dict):
             status = str(mp.get("status") or "pending").strip() or "pending"
             tc = str(mp.get("target_code") or "").strip()
+            tc_u = tc.upper()
             if status == "mapped":
                 if tc and tc in by_code:
                     return _store_hit(by_code[tc])
+                if tc_u and tc_u in by_code_upper:
+                    return _store_hit(by_code_upper[tc_u])
                 tname = str(mp.get("target_name") or "").strip()
                 treg = normalize_region(mp.get("region"))
                 if tc and tname:
                     return {
-                        "code": tc,
-                        "name": tname,
+                        "code": tc_u,
+                        "name": mask_sensitive_text(tname),
                         "region": treg,
                         "status": "mapped",
                     }
@@ -459,6 +641,244 @@ def vehicle_profile_url(vin: str | None, *, host_header: str = "") -> str:
     if not val:
         return ""
     return f"{segments_public_base(host_header)}/vehicles/{urllib.parse.quote(val, safe='')}"
+
+
+def _clean_local_override_base(raw: str) -> str:
+    clean = raw.strip().rstrip("/")
+    for suffix in ("/api/v1/export", "/api/v1/directory"):
+        if clean.endswith(suffix):
+            clean = clean[: -len(suffix)].rstrip("/")
+    return clean
+
+
+def store_profile_url(store_code: str | None, *, system: str = "groups", host_header: str = "") -> str:
+    """构造跨 7 大业务系统的单店详情页标准直达链接。
+
+    - 自动清理空白并转大写；空值返回 `""`。
+    - 公网网关或空 `host_header` 时一律返回完整绝对公网 URL（防止 Nginx `sub_filter`/`proxy_redirect` 误拼双前缀）。
+    - 本地 `127.0.0.1` / `localhost` / `testserver` 调试时返回 `http://127.0.0.1:<port>/stores/<CODE>`，
+      支持对应系统环境变量 `MHERO_<SYS>_URL` 覆盖。
+    """
+    code = str(store_code or "").strip().upper()
+    if not code:
+        return ""
+    sys_id = str(system or "groups").strip().lower()
+    if sys_id not in _STORE_SYSTEM_ROUTE_MAP:
+        sys_id = "groups"
+    _, _, _, path_tpl, default_port = _STORE_SYSTEM_ROUTE_MAP[sys_id]
+    quoted = urllib.parse.quote(code, safe="")
+
+    host = _extract_host_name(host_header)
+    if host in _LOCAL_DEV_HOSTS:
+        env_names = _STORE_SYSTEM_ENV_VARS.get(sys_id, (f"MHERO_{sys_id.upper()}_URL",))
+        disabled = False
+        for env_name in env_names:
+            raw_env = os.getenv(env_name, "").strip()
+            if not raw_env:
+                continue
+            if raw_env.lower() in _URL_DISABLED_VALUES:
+                disabled = True
+                break
+            clean = _clean_local_override_base(raw_env)
+            if clean:
+                return f"{clean}/stores/{quoted}"
+        if not disabled:
+            return f"http://127.0.0.1:{default_port}/stores/{quoted}"
+
+    pub_base = (os.getenv("MHERO_PUBLIC_BASE_URL") or "").strip().rstrip("/") or DEFAULT_PUBLIC_BASE_URL
+    return f"{pub_base}{path_tpl.format(code=quoted)}"
+
+
+def build_store_cross_links(
+    store_code: str | None,
+    *,
+    current_system: str = "",
+    host_header: str = "",
+) -> list[dict[str, Any]]:
+    """生成 7 大业务系统的单店切换栏有序链接列表。"""
+    code = str(store_code or "").strip().upper()
+    if not code:
+        return []
+    cur = str(current_system or "").strip().lower()
+    return [
+        {
+            "id": sid,
+            "label": label,
+            "short_label": short_label,
+            "url": store_profile_url(code, system=sid, host_header=host_header),
+            "active": sid == cur,
+        }
+        for sid, label, short_label, _path_tpl, _port in STORE_SYSTEM_ROUTES
+    ]
+
+
+def lookup_store_detail(store_code: str | None, *, host_header: str = "") -> dict[str, Any]:
+    """只读查询标准门店完整档案与 7 系统单店切换链接（优先融合快照与只读 `store_groups.sqlite3`，无库优雅降级）。"""
+    raw = str(store_code or "").strip()
+    code_u = raw.upper()
+    if not code_u:
+        return {
+            "found": False,
+            "code": "",
+            "name": "",
+            "full_name": "",
+            "region": "",
+            "province": "",
+            "city": "",
+            "district": "",
+            "status": "",
+            "store_type": "",
+            "store_func": "",
+            "address": "",
+            "email": "",
+            "joined_at": "",
+            "legacy_code": "",
+            "legacy_name": "",
+            "supervisor_name": "",
+            "service_manager_names": [],
+            "feishu_ready": False,
+            "tech_support": "",
+            "tech_director": "",
+            "tech_region": "",
+            "note": "",
+            "retired_at": "",
+            "retired_reason": "",
+            "aliases": [],
+            "segments": [],
+            "store_url": "",
+            "cross_links": [],
+        }
+
+    base: dict[str, Any] = {
+        "found": False,
+        "code": code_u,
+        "name": "",
+        "full_name": "",
+        "region": "",
+        "province": "",
+        "city": "",
+        "district": "",
+        "status": "",
+        "store_type": "",
+        "store_func": "",
+        "address": "",
+        "email": "",
+        "joined_at": "",
+        "legacy_code": "",
+        "legacy_name": "",
+        "supervisor_name": "",
+        "service_manager_names": [],
+        "feishu_ready": False,
+        "tech_support": "",
+        "tech_director": "",
+        "tech_region": "",
+        "note": "",
+        "retired_at": "",
+        "retired_reason": "",
+        "aliases": [],
+        "segments": [],
+        "store_url": store_profile_url(code_u, system="groups", host_header=host_header),
+        "cross_links": build_store_cross_links(code_u, host_header=host_header),
+    }
+
+    if _is_disabled():
+        return base
+
+    snap_rec: dict[str, Any] | None = None
+    with _LOCK:
+        snap = load_snapshot()
+        idx = _CACHE_INDEXES if snap else {}
+        if idx:
+            snap_rec = (
+                idx["by_code_upper"].get(code_u)
+                or idx["by_legacy_code"].get(code_u)
+                or idx["by_name"].get(raw)
+                or idx["by_legacy_name"].get(raw)
+            )
+            if snap_rec is None:
+                res = resolve_store(raw)
+                if res and res.get("status") == "mapped" and res.get("code"):
+                    snap_rec = idx["by_code_upper"].get(str(res["code"]).upper())
+
+    if snap_rec is not None:
+        resolved_code = str(snap_rec.get("code") or code_u).strip().upper()
+        base["found"] = True
+        base["code"] = resolved_code
+        for k in (
+            "name", "full_name", "region", "province", "city", "district",
+            "status", "store_type", "store_func", "address", "email",
+            "joined_at", "legacy_code", "legacy_name", "supervisor_name",
+            "tech_support", "tech_director", "tech_region", "note",
+            "retired_at", "retired_reason",
+        ):
+            if snap_rec.get(k):
+                base[k] = snap_rec[k]
+        if snap_rec.get("service_manager_names"):
+            base["service_manager_names"] = list(snap_rec["service_manager_names"])
+        if snap_rec.get("feishu_ready"):
+            base["feishu_ready"] = True
+        if snap_rec.get("aliases"):
+            base["aliases"] = list(snap_rec["aliases"])
+        if snap_rec.get("segments"):
+            base["segments"] = list(snap_rec["segments"])
+
+    target_code = base["code"]
+    db_path = _resolve_groups_db_path()
+    conn: sqlite3.Connection | None = None
+    try:
+        if db_path.is_file():
+            uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+            conn.row_factory = sqlite3.Row
+            cs_cols = _table_columns(conn, "canonical_stores")
+            if cs_cols and "code" in cs_cols:
+                want_cols = [
+                    "code", "name", "region", "province", "city", "district", "status",
+                    "full_name", "legacy_code", "legacy_name", "store_type", "store_func",
+                    "address", "email", "joined_at", "supervisor_name", "service_managers_json",
+                    "feishu_ready", "tech_support", "tech_director", "tech_region",
+                    "note", "retired_at", "retired_reason",
+                ]
+                sel_cols = [c for c in want_cols if c in cs_cols]
+                row = conn.execute(
+                    f"SELECT {', '.join(sel_cols)} FROM canonical_stores WHERE UPPER(code) = ? LIMIT 1",
+                    (target_code,),
+                ).fetchone()
+                if row is None and "legacy_code" in cs_cols:
+                    row = conn.execute(
+                        f"SELECT {', '.join(sel_cols)} FROM canonical_stores WHERE UPPER(legacy_code) = ? LIMIT 1",
+                        (target_code,),
+                    ).fetchone()
+                if row is not None:
+                    norm_db = _normalize_store_record({k: row[k] for k in row.keys()})
+                    base["found"] = True
+                    base["code"] = norm_db["code"] or target_code
+                    for k in (
+                        "name", "full_name", "region", "province", "city", "district",
+                        "status", "store_type", "store_func", "address", "email",
+                        "joined_at", "legacy_code", "legacy_name", "supervisor_name",
+                        "tech_support", "tech_director", "tech_region", "note",
+                        "retired_at", "retired_reason",
+                    ):
+                        if norm_db.get(k):
+                            base[k] = norm_db[k]
+                    if norm_db.get("service_manager_names"):
+                        base["service_manager_names"] = list(norm_db["service_manager_names"])
+                    if "feishu_ready" in sel_cols:
+                        base["feishu_ready"] = bool(row["feishu_ready"])
+    except (sqlite3.Error, OSError):
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    final_code = base["code"]
+    base["store_url"] = store_profile_url(final_code, system="groups", host_header=host_header)
+    base["cross_links"] = build_store_cross_links(final_code, host_header=host_header)
+    return base
 
 
 def _resolve_groups_db_path() -> Path:

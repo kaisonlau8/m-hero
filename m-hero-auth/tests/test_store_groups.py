@@ -347,3 +347,150 @@ def test_lookup_vehicles_owners_batch_readonly_and_graceful_fallback(tmp_path: P
     bad_db.write_text("not a sqlite database", encoding="utf-8")
     monkeypatch.setenv("MHERO_GROUPS_DB_PATH", str(bad_db))
     assert store_groups.lookup_vehicles_owners(vins=["LDP917TEST0000001"], owner_ids=["C100"]) == {"by_vin": {}, "by_owner": {}}
+
+
+def test_store_profile_url_and_build_store_cross_links(monkeypatch: pytest.MonkeyPatch):
+    from mhero_auth import STORE_SYSTEM_ROUTES, build_store_cross_links, store_profile_url
+
+    assert [r[0] for r in STORE_SYSTEM_ROUTES] == [
+        "groups", "contacts", "cleaner", "report", "nss", "accident", "vip",
+    ]
+    # 空编码返回空字符串 / 空列表
+    assert store_profile_url("") == ""
+    assert store_profile_url(None) == ""
+    assert build_store_cross_links("  ") == []
+
+    # 公网默认与空 host_header：返回绝对公网 URL + 编码大写
+    assert store_profile_url(" mschub002 ") == "https://sso-after-sales.m-hero.com/segments/stores/MSCHUB002"
+    assert store_profile_url("mschub002", system="contacts") == "https://sso-after-sales.m-hero.com/contacts/stores/MSCHUB002"
+    assert store_profile_url("mschub002", system="cleaner") == "https://sso-after-sales.m-hero.com/timeout/stores/MSCHUB002"
+    assert store_profile_url("mschub002", system="report") == "https://sso-after-sales.m-hero.com/report/stores/MSCHUB002"
+    assert store_profile_url("mschub002", system="nss") == "https://sso-after-sales.m-hero.com/nss/stores/MSCHUB002"
+    assert store_profile_url("mschub002", system="accident") == "https://sso-after-sales.m-hero.com/accident/stores/MSCHUB002"
+    assert store_profile_url("mschub002", system="vip") == "https://sso-after-sales.m-hero.com/vip/stores/MSCHUB002"
+    assert store_profile_url("A/B", system="groups") == "https://sso-after-sales.m-hero.com/segments/stores/A%2FB"
+
+    links = build_store_cross_links("mschub002", current_system="contacts")
+    assert len(links) == 7
+    assert [it["id"] for it in links] == ["groups", "contacts", "cleaner", "report", "nss", "accident", "vip"]
+    assert [it["active"] for it in links] == [False, True, False, False, False, False, False]
+    assert links[0]["label"] == "门店总档案" and links[0]["short_label"] == "总档案"
+    assert links[2]["url"] == "https://sso-after-sales.m-hero.com/timeout/stores/MSCHUB002"
+
+    # 本地开发 host_header（含 MHERO_<SYS>_URL 覆盖）
+    assert store_profile_url("MSCHUB002", system="groups", host_header="127.0.0.1:9015") == "http://127.0.0.1:9016/stores/MSCHUB002"
+    assert store_profile_url("MSCHUB002", system="cleaner", host_header="localhost:9016") == "http://127.0.0.1:5001/stores/MSCHUB002"
+    assert store_profile_url("MSCHUB002", system="vip", host_header="testserver") == "http://127.0.0.1:9002/stores/MSCHUB002"
+
+    monkeypatch.setenv("MHERO_CONTACTS_URL", "http://127.0.0.1:19015/api/v1/directory")
+    assert store_profile_url("MSCHUB002", system="contacts", host_header="127.0.0.1:9016") == "http://127.0.0.1:19015/stores/MSCHUB002"
+    # 公网域名不受本地覆盖干扰
+    assert store_profile_url("MSCHUB002", system="contacts", host_header="sso-after-sales.m-hero.com") == "https://sso-after-sales.m-hero.com/contacts/stores/MSCHUB002"
+
+
+def test_resolve_store_legacy_fields_and_lookup_store_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sqlite3
+    from mhero_auth import lookup_store_detail
+
+    snap = _sample_snapshot()
+    snap["stores"][0].update({
+        "status": "active",
+        "store_type": "直营店",
+        "store_func": "用户中心",
+        "full_name": "猛士汽车科技（武汉）光谷用户中心有限公司",
+        "address": "湖北省武汉市江夏区光谷大道88号 联系13812345678",
+        "email": "whgg@example.invalid",
+        "joined_at": "2024-06-01",
+        "supervisor_name": "许三林",
+        "service_manager_names": ["金铃伟", "陈二"],
+        "tech_support": "王工",
+        "tech_director": "华中技术大区",
+        "tech_region": "鄂湘片区",
+        "legacy_code": "OLD_HUB_02",
+        "legacy_name": "猛士武汉江夏旧中心",
+    })
+    export_file = tmp_path / "store_groups.json"
+    export_file.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("MHERO_GROUPS_EXPORT_PATH", str(export_file))
+    monkeypatch.setenv("MHERO_GROUPS_DB_PATH", str(tmp_path / "missing_groups.sqlite3"))
+
+    # 1) 按 legacy_code / legacy_name / 小写 code 解析均命中，且保留扩展字段并脱敏地址中手机号
+    for q in ("mschub002", "OLD_HUB_02", "old_hub_02", "猛士武汉江夏旧中心", "猛士汽车科技（武汉）光谷用户中心有限公司"):
+        hit = store_groups.resolve_store(q)
+        assert hit is not None and hit["code"] == "MSCHUB002"
+        assert hit["status"] == "mapped"
+        assert hit["store_type"] == "直营店"
+        assert hit["store_func"] == "用户中心"
+        assert hit["supervisor_name"] == "许三林"
+        assert hit["service_manager_names"] == ["金铃伟", "陈二"]
+        assert hit["tech_support"] == "王工"
+        assert hit["tech_director"] == "华中技术大区"
+        assert hit["tech_region"] == "鄂湘片区"
+        assert hit["legacy_code"] == "OLD_HUB_02"
+        assert hit["legacy_name"] == "猛士武汉江夏旧中心"
+        assert "138****5678" in hit["address"] and "13812345678" not in hit["address"]
+
+    # 2) lookup_store_detail 仅靠快照也能优雅返回标准门店信息 + 7 系统 cross_links
+    d_snap = lookup_store_detail("old_hub_02")
+    assert d_snap["found"] is True
+    assert d_snap["code"] == "MSCHUB002"
+    assert d_snap["store_type"] == "直营店"
+    assert d_snap["supervisor_name"] == "许三林"
+    assert d_snap["service_manager_names"] == ["金铃伟", "陈二"]
+    assert "13812345678" not in d_snap["address"]
+    assert len(d_snap["cross_links"]) == 7
+    assert d_snap["store_url"] == "https://sso-after-sales.m-hero.com/segments/stores/MSCHUB002"
+
+    # 3) 只读 store_groups.sqlite3 补全（含 v8 扩展列），且未知门店优雅降级
+    db_file = tmp_path / "store_groups.sqlite3"
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE canonical_stores (
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            region TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            full_name TEXT NOT NULL DEFAULT '',
+            legacy_code TEXT NOT NULL DEFAULT '',
+            legacy_name TEXT NOT NULL DEFAULT '',
+            store_type TEXT NOT NULL DEFAULT '',
+            store_func TEXT NOT NULL DEFAULT '',
+            address TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
+            joined_at TEXT NOT NULL DEFAULT '',
+            supervisor_name TEXT NOT NULL DEFAULT '',
+            service_managers_json TEXT NOT NULL DEFAULT '[]',
+            feishu_ready INTEGER NOT NULL DEFAULT 0,
+            tech_support TEXT NOT NULL DEFAULT '',
+            tech_director TEXT NOT NULL DEFAULT '',
+            tech_region TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO canonical_stores VALUES "
+        "('MSCCQS001', '猛士重庆南岸中心', '西南区', 'active', '重庆南岸全称', 'OLD_CQ_1', '重庆旧店', "
+        "'代理店', '交付服务中心', '重庆市南岸区99号', 'cq@example.invalid', '2025-01-15', '李督导', "
+        "'[{\"name\": \"赵经理\", \"phone\": \"13900001111\"}]', 1, '陈工', '西南技术大区', '川渝片区')"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("MHERO_GROUPS_DB_PATH", str(db_file))
+
+    d_db = lookup_store_detail("msccqs001", host_header="127.0.0.1:9015")
+    assert d_db["found"] is True
+    assert d_db["code"] == "MSCCQS001"
+    assert d_db["store_type"] == "代理店"
+    assert d_db["store_func"] == "交付服务中心"
+    assert d_db["supervisor_name"] == "李督导"
+    assert d_db["service_manager_names"] == ["赵经理"]
+    assert d_db["feishu_ready"] is True
+    assert d_db["tech_region"] == "川渝片区"
+    assert d_db["store_url"] == "http://127.0.0.1:9016/stores/MSCCQS001"
+    assert "13900001111" not in json.dumps(d_db, ensure_ascii=False)
+
+    d_miss = lookup_store_detail("UNKNOWN_999")
+    assert d_miss["found"] is False
+    assert d_miss["code"] == "UNKNOWN_999"
+    assert len(d_miss["cross_links"]) == 7
