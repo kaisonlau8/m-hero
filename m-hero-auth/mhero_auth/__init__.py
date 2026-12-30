@@ -4,6 +4,34 @@ Flask:   from mhero_auth.flask_adapter import init_app;  init_app(app, "hub")
 FastAPI: from mhero_auth.asgi import AuthMiddleware;   app.add_middleware(AuthMiddleware, app_name="reportdb")
 """
 from .core import AuthConfig, Authenticator, Decision, Request, Session  # noqa: F401
+from .policy import (  # noqa: F401
+    CANONICAL_REGIONS,
+    DEFAULT_ROLE_TEMPLATES,
+    TEMPLATE_APP_IDS,
+    PolicyUnavailable,
+    delete_account_binding,
+    get_account_binding,
+    get_role_template_apps,
+    load_policy,
+    lookup_contacts_supervisor_regions,
+    normalize_region,
+    normalize_regions,
+    normalize_store_codes,
+    policy_file_exists,
+    policy_path,
+    resolve_effective_apps,
+    resolve_store_names,
+    resolve_supervisor_regions,
+    save_account_binding,
+    save_role_template,
+)
+from .roles import (  # noqa: F401
+    APP_ROLE_LABEL,
+    LEVEL_ROLE_SUFFIX,
+    RANK,
+    ROLE_LABEL,
+    ROLES,
+)
 from .privacy import (  # noqa: F401
     mask_id_card,
     mask_phone,

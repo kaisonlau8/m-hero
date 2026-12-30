@@ -40,6 +40,16 @@ def test_boardui_collapse_arrow_and_standard_chevron_contract():
     assert ".ds-check-inline," in css
     assert "label:has(> input[type=\"checkbox\"])" in css
     assert "th :is(.ds-check-inline, .ant-checkbox)" in css
+    # 全系统统一版式变量与顶栏/容器/胶囊导航规范（1360px / 24px / 56px）
+    assert "--ds-page-max: 1360px;" in css
+    assert "--ds-page-pad: 24px;" in css
+    assert "--ant-header-height: 56px;" in css
+    assert "max-width: var(--ds-page-max, 1360px);" in css
+    assert "padding: 0 var(--ds-page-pad, 24px);" in css
+    assert "padding: 20px var(--ds-page-pad, 24px) 40px;" in css
+    assert ".container-fluid {" in css
+    assert ".ds-nav {" in css
+    assert ":root { --ds-page-pad: 16px; }" in css
 
 
 def test_mobile_drawer_breakpoint_and_motion():

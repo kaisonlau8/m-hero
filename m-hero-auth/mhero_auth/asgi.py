@@ -29,7 +29,9 @@ class AuthMiddleware:
         req = Request(scope["method"], scope["path"], headers, cookies,
                       dict(parse_qsl(scope.get("query_string", b"").decode())), client[0])
         d = self.auth.authorize(req)
-        scope.setdefault("state", {})["mhero_session"] = d.session
+        state = scope.setdefault("state", {})
+        state["mhero_session"] = d.session
+        state["mhero_user"] = d.session
         if d.kind == "allow" and d.json_body is None:
             await self.app(scope, receive, send)
             return

@@ -1,14 +1,15 @@
-"""四级角色 + 各系统单独角色（2026-10-19 决定）。
+"""五级角色 + 各系统单独角色。
 
 全局身份（Casdoor 角色）：
   超级管理员 admin            -> mhero-admin            所有系统所有权限；唯一能管账号与权限
   只读管理员 readonly_admin   -> mhero-readonly-admin   所有系统可看全部数据；不能提交/申请/审批/触发/改设置/管账号
-  督导       supervisor       -> mhero-supervisor       全国数据与全部明细（不脱敏）；可在 supervisor_write_paths 上提交申请
-  用户       user             -> 无身份角色              只看汇总（各系统 user_get_paths 白名单）
+  督导       supervisor       -> mhero-supervisor       全国数据与全部明细；仅本所辖售后区域可业务写入
+  门店       store            -> mhero-store            仅查看绑定门店数据与明细，全只读，隐藏规则与通知配置
+  用户       user             -> 无身份角色              只看汇总（各系统 user_get_paths 白名单），禁看明细
 
 各系统单独角色（覆盖全局身份）：由黄页「账号管理」（仅超级管理员）写入共享文件 MHERO_AUTH_ROLE_OVERRIDES_FILE，
 格式 {"<账号>": {"<系统id>": "<角色>"}}。有效角色 = 全局超级管理员 -> admin；否则 单独角色 or 全局身份。
-单独角色不开通系统（是否能进入系统仍看 mhero-app-<id>，全局超级/只读管理员可进入所有系统）。
+单独角色不开通系统（是否能进入系统仍看权限策略模板 / mhero-app-<id>，全局超级管理员可进入所有系统）。
 """
 from __future__ import annotations
 
@@ -18,13 +19,30 @@ import os
 import tempfile
 import threading
 
-ROLES = ("admin", "readonly_admin", "supervisor", "user")
-ROLE_LABEL = {"admin": "超级管理员", "readonly_admin": "只读管理员", "supervisor": "督导", "user": "用户"}
-APP_ROLE_LABEL = {"admin": "本系统超级管理员", "readonly_admin": "只读管理员", "supervisor": "督导", "user": "用户"}
-# Casdoor role-name suffix for each global level (role name = prefix + suffix, e.g. mhero-readonly-admin)
-LEVEL_ROLE_SUFFIX = {"admin": "admin", "readonly_admin": "readonly-admin", "supervisor": "supervisor"}
+ROLES = ("admin", "readonly_admin", "supervisor", "store", "user")
+ROLE_LABEL = {
+    "admin": "超级管理员",
+    "readonly_admin": "只读管理员",
+    "supervisor": "督导",
+    "store": "门店",
+    "user": "用户",
+}
+APP_ROLE_LABEL = {
+    "admin": "本系统超级管理员",
+    "readonly_admin": "只读管理员",
+    "supervisor": "督导",
+    "store": "门店",
+    "user": "用户",
+}
+# Casdoor role-name suffix for each global level (role name = prefix + suffix, e.g. mhero-readonly-admin / mhero-store)
+LEVEL_ROLE_SUFFIX = {
+    "admin": "admin",
+    "readonly_admin": "readonly-admin",
+    "supervisor": "supervisor",
+    "store": "store",
+}
 SUFFIX_LEVEL = {v: k for k, v in LEVEL_ROLE_SUFFIX.items()}
-RANK = {"user": 0, "supervisor": 1, "readonly_admin": 2, "admin": 3}
+RANK = {"user": 0, "store": 1, "supervisor": 2, "readonly_admin": 3, "admin": 4}
 
 _lock = threading.Lock()
 _cache: dict[str, tuple[tuple, dict]] = {}

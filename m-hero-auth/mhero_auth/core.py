@@ -23,9 +23,11 @@ from typing import Any, Callable
 
 log = logging.getLogger("mhero_auth")
 
-# Four roles (decision 2026-10-19, see roles.py): admin(超级管理员) everything; readonly_admin(只读管理员) reads everything,
-# never writes; supervisor(督导) sees ALL data unmasked and may call `supervisor_write_paths` (submit requests);
-# user(用户) only the summary pages listed in `user_get_paths`. Per-system overrides come from the hub-managed file.
+# Five roles (see roles.py & policy.py): admin(超级管理员) everything; readonly_admin(只读管理员) reads everything,
+# never writes; supervisor(督导) reads all & writes own regions on `supervisor_write_paths`;
+# store(门店) reads bound stores only, never writes, hidden from admin_paths;
+# user(用户) only the summary pages listed in `user_get_paths`, never writes.
+from . import policy as _policy  # noqa: E402
 from .roles import RANK as ROLE_LEVEL, LEVEL_ROLE_SUFFIX, SUFFIX_LEVEL, effective_role  # noqa: E402
 # Per-system access (2026-10-10): Casdoor roles `mhero-app-<id>`. An account may enter system X iff it has
 # mhero-app-X, or is a global admin (mhero-admin). Enforced only when MHERO_AUTH_REQUIRE_APP=1 (default OFF).
@@ -109,6 +111,7 @@ class AuthConfig:
     any_role_paths: list[str] = field(default_factory=list)     # any logged-in account, any method (e.g. change own password)
     user_get_paths: list[str] = field(default_factory=list)     # summary pages the 用户(user) role may GET (default: none)
     overrides_file: str = ""              # MHERO_AUTH_ROLE_OVERRIDES_FILE: per-system role overrides written by the hub
+    policy_file: str = ""                 # MHERO_AUTH_POLICY_FILE: shared role templates & region/store scope bindings
     app_exempt_paths: list[str] = field(default_factory=list)   # globs any logged-in account may open even without mhero-app-<id> (REQUIRE_APP); role rules still apply
     service_tokens: dict[str, tuple[str, str]] = field(default_factory=dict)  # token -> (name, role)
     trust_loopback: bool = False          # allow direct 127.0.0.1 calls that did NOT come through a proxy
@@ -122,6 +125,14 @@ class AuthConfig:
     @property
     def app_id(self) -> str:
         return APP_ID_OF.get(self.app_name, self.app_name)
+
+    @property
+    def effective_policy_file(self) -> str:
+        if self.policy_file:
+            return self.policy_file
+        if self.overrides_file:
+            return _policy.policy_path({}, overrides_file=self.overrides_file)
+        return ""
 
     @classmethod
     def from_env(cls, app_name: str, env: dict | None = None, **overrides) -> "AuthConfig":
@@ -163,6 +174,7 @@ class AuthConfig:
             any_role_paths=_csv(g("ANY_ROLE_PATHS")),
             user_get_paths=_csv(g("USER_GET_PATHS")),
             overrides_file=g("ROLE_OVERRIDES_FILE", ""),
+            policy_file=(g("POLICY_FILE", "") or _policy.policy_path(e, overrides_file=g("ROLE_OVERRIDES_FILE", ""))),
             app_exempt_paths=_csv(g("APP_EXEMPT_PATHS")),
             service_tokens=tokens,
             trust_loopback=g("TRUST_LOOPBACK", "0") in ("1", "true", "yes"),
@@ -217,16 +229,110 @@ class Session:
     name: str
     display: str
     email: str
-    role: str                  # EFFECTIVE role in this app: admin|readonly_admin|supervisor|user
+    role: str                  # EFFECTIVE role in this app: admin|readonly_admin|supervisor|store|user
     exp: float
     rv: float = 0.0            # revalidate-after (epoch); page loads after this go through Casdoor silently
     via: str = "session"       # session | service-token | loopback | auth-off
-    apps: tuple = ()           # systems this account may enter (mhero-app-* roles) — from the ID token at login
+    apps: tuple = ()           # systems this account may enter — from policy template / custom_apps or ID token
     ga: bool = False           # global admin (mhero-admin): may enter every system
     iat: float = 0.0           # session issue time (for force-logout via the revoke file)
     has_apps: bool = True      # False for cookies minted before app roles existed -> re-login when REQUIRE_APP is on
     gr: bool = False           # global read-only admin (mhero-readonly-admin): may enter (read) every system
     global_role: str = ""      # role from the ID token (before the per-system override)
+    regions: tuple[str, ...] = ()      # 督导所辖售后区域（标准化名称，如 ("华东区",)）
+    store_codes: tuple[str, ...] = ()  # 门店角色绑定的标准门店编码（大写）
+    store_names: tuple[str, ...] = ()  # 门店角色绑定的标准门店名称
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+    @property
+    def is_readonly_admin(self) -> bool:
+        return self.role == "readonly_admin"
+
+    @property
+    def is_supervisor(self) -> bool:
+        return self.role == "supervisor"
+
+    @property
+    def is_store(self) -> bool:
+        return self.role == "store"
+
+    @property
+    def is_user(self) -> bool:
+        return self.role == "user"
+
+    @property
+    def can_write(self) -> bool:
+        return self.role in ("admin", "supervisor")
+
+    @property
+    def can_write_global(self) -> bool:
+        return self.role == "admin"
+
+    @property
+    def can_view_config(self) -> bool:
+        return self.role in ("admin", "readonly_admin")
+
+    @property
+    def can_view_details(self) -> bool:
+        return self.role in ("admin", "readonly_admin", "supervisor", "store")
+
+    def can_write_region(self, region: str | None) -> bool:
+        if self.role == "admin":
+            return True
+        if self.role == "supervisor":
+            norm = _policy.normalize_region(region)
+            if not norm:
+                return False
+            return norm in {_policy.normalize_region(r) for r in self.regions}
+        return False
+
+    def can_write_store(self, store_code_or_name: str | None) -> bool:
+        if self.role == "admin":
+            return True
+        if self.role == "supervisor":
+            raw = str(store_code_or_name or "").strip()
+            if not raw:
+                return False
+            try:
+                from . import store_groups
+
+                hit = store_groups.resolve_store(raw)
+                if hit and hit.get("region"):
+                    return self.can_write_region(hit["region"])
+                detail = store_groups.lookup_store_detail(raw)
+                if detail and detail.get("found") and detail.get("region"):
+                    return self.can_write_region(detail["region"])
+            except Exception:  # noqa: BLE001
+                return False
+            return False
+        return False
+
+    def can_read_store(self, store_code: str | None) -> bool:
+        if self.role in ("admin", "readonly_admin", "supervisor"):
+            return True
+        if self.role == "store":
+            raw = str(store_code or "").strip()
+            if not raw or not self.store_codes:
+                return False
+            allowed = {str(c).strip().upper() for c in self.store_codes if str(c).strip()}
+            code_u = raw.upper()
+            if code_u in allowed:
+                return True
+            try:
+                from . import store_groups
+
+                hit = store_groups.resolve_store(raw)
+                if hit and str(hit.get("code") or "").strip().upper() in allowed:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        return False
+
+    can_access_store = can_read_store
 
 
 @dataclass
@@ -301,6 +407,32 @@ class Authenticator:
         if self.is_revoked(s):
             return None
         s.role = effective_role(g_role, s.name, self.cfg.app_id, global_admin=s.ga, path=self.cfg.overrides_file)
+        p_file = self.cfg.effective_policy_file
+        has_pol = _policy.policy_file_exists(p_file)
+        if has_pol:
+            s.apps = _policy.resolve_effective_apps(
+                s.name,
+                g_role,
+                global_admin=s.ga,
+                global_readonly_admin=s.gr,
+                token_apps=s.apps,
+                path=p_file,
+            )
+            s.has_apps = True
+            binding = _policy.get_account_binding(s.name, p_file)
+        else:
+            binding = {"regions": [], "store_codes": [], "use_template_apps": True, "custom_apps": []}
+        if s.role == "supervisor" or g_role == "supervisor":
+            s.regions = _policy.resolve_supervisor_regions(
+                s.name,
+                s.display,
+                binding.get("regions") or None,
+                path=p_file if has_pol else None,
+            )
+        if s.role == "store" or g_role == "store":
+            codes = tuple(_policy.normalize_store_codes(binding.get("store_codes")))
+            s.store_codes = codes
+            s.store_names = _policy.resolve_store_names(codes) if codes else ()
         return s
 
     # -- force logout (revoke file written by the hub account page): session issued before the entry is void
@@ -335,8 +467,14 @@ class Authenticator:
     def has_access(self, s: Session) -> bool:
         if s.via != "session":
             return True            # service tokens / loopback are not accounts
-        if s.ga or s.gr:
-            return True            # global super / read-only admin: every system
+        if s.ga:
+            return True            # global super admin: every system
+        if _policy.policy_file_exists(self.cfg.effective_policy_file):
+            if self.cfg.app_id == "hub":
+                return True        # 黄页始终允许已登录账号进入查看自己有权限的系统卡片
+            return self.cfg.app_id in s.apps
+        if s.gr:
+            return True            # legacy mode without policy file: global read-only admin enters every system
         if self.cfg.app_id == "hub":
             return bool(s.apps)     # the 黄页 is the entry point: any account with at least one system may open it (it only lists their own cards)
         return self.cfg.app_id in s.apps
@@ -365,7 +503,7 @@ class Authenticator:
         return self.cfg.write_role
 
     def allowed(self, req: Request, s: Session) -> tuple[bool, str]:
-        """-> (allowed, what is needed). Four roles; readonly_admin never writes; user only GETs user_get_paths."""
+        """-> (allowed, what is needed). Five roles; readonly_admin/store/user never write; admin_paths only admin & readonly_admin(GET)."""
         role, path, safe = s.role, req.path, req.method in SAFE_METHODS
         if self._match(path, self.cfg.account_paths):
             return (role == "admin" and s.ga), "global_admin"
@@ -376,12 +514,14 @@ class Authenticator:
         if safe:
             if role in ("admin", "readonly_admin"):
                 return True, ""
-            if role == "supervisor" and ROLE_LEVEL.get(self.cfg.read_role, 1) <= ROLE_LEVEL["supervisor"]:
+            if role == "supervisor" and ROLE_LEVEL.get(self.cfg.read_role, ROLE_LEVEL["supervisor"]) <= ROLE_LEVEL["supervisor"]:
+                return True, ""
+            if role == "store" and self.cfg.read_role != "admin":
                 return True, ""
             if role == "user" and (self.cfg.read_role == "user" or self._match(path, self.cfg.user_get_paths)):
                 return True, ""
             return False, ("supervisor" if role == "user" else self.cfg.read_role)
-        if role == "readonly_admin":
+        if role in ("readonly_admin", "store", "user"):
             return False, "admin"
         if self._match(path, self.cfg.supervisor_write_paths):
             return role in ("admin", "supervisor"), "supervisor"
@@ -437,7 +577,8 @@ class Authenticator:
         if self._loopback_ok(req):
             return Decision("allow", session=Session("loopback", "loopback", "loopback", "", "supervisor", 0, via="loopback"))
         s = self.session_from(req)
-        if s and self.cfg.require_app and not s.has_apps:
+        has_pol = _policy.policy_file_exists(self.cfg.effective_policy_file)
+        if s and self.cfg.require_app and not s.has_apps and not has_pol:
             s = None        # old cookie without app info: send through login once (silent SSO) so it is re-minted
         if not s:
             # Never start OAuth for browser chrome probes — that overwrites mh_*_st mid-login.
@@ -454,7 +595,7 @@ class Authenticator:
             return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login?next={urllib.parse.quote(nxt, safe='')}")
         if req.method not in SAFE_METHODS and not self._same_origin(req):
             return Decision("deny", 403, json_body={"error": "cross-site request blocked"}, body="cross-site request blocked")
-        if self.cfg.require_app and not self.has_access(s) and not self._match(req.path, self.cfg.app_exempt_paths):
+        if (self.cfg.require_app or has_pol) and not self.has_access(s) and not self._match(req.path, self.cfg.app_exempt_paths):
             return self._no_app(s)
         return self._check_role(req, s)
 
@@ -479,6 +620,7 @@ class Authenticator:
             lab = {"global_admin": "超级管理员（全局）", **ROLE_LABEL}
             msg = ("你的账号是「用户」，只能查看汇总页面" if s.role == "user" else
                    "只读管理员只能查看，不能修改" if s.role == "readonly_admin" and req.method not in SAFE_METHODS else
+                   "门店角色只能查看本店数据，不能修改" if s.role == "store" and req.method not in SAFE_METHODS else
                    f"需要 {lab.get(need, need)}，当前角色 {ROLE_LABEL.get(s.role, s.role)}")
             return Decision("deny", 403, json_body={"error": "forbidden", "need": need, "have": s.role},
                             body=f"403 权限不足：{msg}", session=s)
@@ -627,9 +769,25 @@ class Authenticator:
             s = self.session_from(req)
             if not s:
                 return Decision("deny", 401, json_body={"authenticated": False})
-            return Decision("allow", status=200, json_body={"authenticated": True, "name": s.name, "display": s.display,
-                                                            "email": s.email, "role": s.role, "global_role": s.global_role, "exp": s.exp, "apps": list(s.apps),
-                                                            "global_admin": s.ga, "global_readonly_admin": s.gr}, session=s)
+            return Decision("allow", status=200, json_body={
+                "authenticated": True,
+                "name": s.name,
+                "display": s.display,
+                "email": s.email,
+                "role": s.role,
+                "global_role": s.global_role,
+                "exp": s.exp,
+                "apps": list(s.apps),
+                "global_admin": s.ga,
+                "global_readonly_admin": s.gr,
+                "regions": list(s.regions),
+                "store_codes": list(s.store_codes),
+                "store_names": list(s.store_names),
+                "can_write": s.can_write,
+                "can_write_global": s.can_write_global,
+                "can_view_config": s.can_view_config,
+                "can_view_details": s.can_view_details,
+            }, session=s)
         return Decision("deny", 404, body="not found", json_body={"error": "not found"})
 
     def _login(self, req: Request) -> Decision:
@@ -706,9 +864,29 @@ class Authenticator:
         gr = (self.cfg.role_prefix + LEVEL_ROLE_SUFFIX["readonly_admin"]) in {
             (r.get("name") if isinstance(r, dict) else str(r)) for r in claims.get("roles") or []}
         nxt_path = urllib.parse.urlsplit(self._safe_next(st.get("next", "/"))).path
-        if self.cfg.require_app and not (ga or gr or self.cfg.app_id in apps or (self.cfg.app_id == "hub" and apps)
-                                         or self._match(nxt_path, self.cfg.app_exempt_paths)):
-            log.warning("mhero_auth[%s] %suser %s has no mhero-app-%s role", self.cfg.app_name,
+        p_file = self.cfg.effective_policy_file
+        has_pol = _policy.policy_file_exists(p_file)
+        eff_apps = (
+            _policy.resolve_effective_apps(
+                claims.get("name", ""),
+                role,
+                global_admin=ga,
+                global_readonly_admin=gr,
+                token_apps=apps,
+                path=p_file,
+            )
+            if has_pol
+            else apps
+        )
+        can_enter = (
+            ga
+            or (self.cfg.app_id == "hub" and (has_pol or bool(eff_apps)))
+            or (not has_pol and gr)
+            or (self.cfg.app_id in eff_apps)
+            or self._match(nxt_path, self.cfg.app_exempt_paths)
+        )
+        if (self.cfg.require_app or has_pol) and not can_enter:
+            log.warning("mhero_auth[%s] %suser %s has no access to %s", self.cfg.app_name,
                         "AUDIT would deny: " if self.effective_mode() == "audit" else "", claims.get("name"), self.cfg.app_id)
             if self.effective_mode() != "audit":
                 d = self._no_app(name=claims.get("displayName") or claims.get("name") or "")

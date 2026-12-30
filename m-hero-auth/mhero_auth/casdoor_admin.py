@@ -20,7 +20,7 @@ import urllib.request
 
 from .core import APP_IDS, APP_ROLE_PREFIX
 
-ROLE_ADMIN, ROLE_SUPERVISOR = "admin", "supervisor"
+ROLE_ADMIN, ROLE_SUPERVISOR, ROLE_STORE = "admin", "supervisor", "store"
 ROLE_READONLY_ADMIN = "readonly-admin"
 
 
@@ -112,9 +112,22 @@ class CasdoorAdmin:
         return {r["name"]: r for r in (self._api("GET", "/api/get-roles", query={"owner": self.org}) or [])}
 
     # -- writes
+    def ensure_role(self, role_name: str, display_name: str = "") -> bool:
+        """Idempotently ensure a single Casdoor role exists in this org. Returns True if created."""
+        with self._lock:
+            have = self.list_roles()
+            if role_name in have:
+                return False
+            self._api("POST", "/api/add-role", body={
+                "owner": self.org, "name": role_name, "displayName": display_name or role_name,
+                "users": [], "groups": [], "roles": [], "domains": [], "isEnabled": True,
+            })
+            return True
+
     def ensure_roles(self, prefix: str = "mhero-") -> list[str]:
         have, made = self.list_roles(), []
-        want = {prefix + ROLE_ADMIN: "超级管理员", prefix + ROLE_READONLY_ADMIN: "只读管理员", prefix + ROLE_SUPERVISOR: "督导",
+        want = {prefix + ROLE_ADMIN: "超级管理员", prefix + ROLE_READONLY_ADMIN: "只读管理员",
+                prefix + ROLE_SUPERVISOR: "督导", prefix + ROLE_STORE: "门店",
                 **{f"{prefix}{APP_ROLE_PREFIX}{a}": f"系统权限：{a}" for a in APP_IDS}}
         for name, disp in want.items():
             if name not in have:
@@ -128,7 +141,13 @@ class CasdoorAdmin:
         with self._lock:
             r = self.list_roles().get(role)
             if r is None:
-                raise CasdoorError(f"role {role} does not exist (run the bootstrap)")
+                if role.endswith("-" + ROLE_STORE) or role == ROLE_STORE:
+                    if not present:
+                        return False
+                    self.ensure_role(role, "门店")
+                    r = self.list_roles().get(role)
+                if r is None:
+                    raise CasdoorError(f"role {role} does not exist (run the bootstrap)")
             uid = self._uid(user)
             users = list(r.get("users") or [])
             if present == (uid in users):

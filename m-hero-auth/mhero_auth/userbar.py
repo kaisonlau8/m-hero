@@ -14,10 +14,13 @@ import re
 from html import escape
 
 from .ds import sprite_only
-
-from .roles import ROLE_LABEL  # noqa: E402  四级角色中文名
+from . import policy as _policy
+from .roles import ROLE_LABEL  # noqa: E402  五级角色中文名
 
 _UB_ICONS = ("i-user", "i-caret-down", "i-setting", "i-team", "i-logout")
+_RE_PHONE_PURE = re.compile(r"^(?:\+?86)?1[3-9]\d{9}$")
+_RE_PHONE_MASKED = re.compile(r"^1[3-9]\d\*+\d{2,4}$")
+_RE_NAME_WITH_PHONE = re.compile(r"^(.+?)\s*[(（]\s*(?:\+?86)?1[3-9]\d(?:\d{4}|\*{4})\d{4}\s*[)）]$")
 
 # 断点 860px，与 antd-lite.css 顶栏汉堡一致。
 _CSS = """
@@ -33,7 +36,7 @@ _CSS = """
   color:var(--ub-text);
   font:var(--type-body-medium,500 14px/20px system-ui,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif)
 }
-#mhero-userbar:not(.ub-docked){position:fixed;top:max(5px,calc((var(--ant-header-height,46px) - 36px) / 2));right:14px;z-index:2147483000}
+#mhero-userbar:not(.ub-docked){position:fixed;top:max(5px,calc((var(--ant-header-height,56px) - 36px) / 2));right:14px;z-index:2147483000}
 #mhero-userbar.ub-docked{position:relative;margin-left:auto;padding-left:8px;flex:none;z-index:40}
 #mhero-userbar .ai{width:1em;height:1em;fill:currentColor;display:block;flex:none}
 #mhero-userbar .hb{display:none}
@@ -48,6 +51,7 @@ _CSS = """
 #mhero-userbar .t .n{overflow:hidden;text-overflow:ellipsis;max-width:130px;line-height:1.2}
 #mhero-userbar .r{background:var(--color-badge-neutral-background,#ebebeb);border-radius:999px;padding:0 9px;height:22px;line-height:1;font-size:12px;color:var(--ub-text);display:inline-flex;align-items:center;justify-content:center;flex:none}
 #mhero-userbar .r.ra{background:var(--ub-selection);color:var(--ub-accent)}
+#mhero-userbar .ub-scope{background:var(--color-background-secondary-default,#f7f7f7);border:1px solid var(--ub-border);border-radius:999px;padding:0 8px;height:22px;line-height:1;font-size:12px;color:var(--ub-muted);display:inline-flex;align-items:center;max-width:128px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
 #mhero-userbar .t .c{color:var(--ub-muted);font-size:14px;transition:transform .2s cubic-bezier(.23,1,.32,1),color .15s ease}
 #mhero-userbar.open .t .c{transform:rotate(180deg);color:var(--ub-accent)}
 #mhero-userbar .dd{display:none;position:absolute;right:0;top:calc(100% + 6px);padding:6px;min-width:196px;background:var(--ub-surface);border:1px solid var(--ub-border);border-radius:var(--radius-2xl,16px);box-shadow:var(--shadow-md,0 2px 6px rgb(0 0 0 / .10));z-index:45}
@@ -62,6 +66,7 @@ _CSS = """
 @media (min-width:861px) and (max-width:1180px){
   #mhero-userbar .t{gap:6px;padding:0 8px 0 10px}
   #mhero-userbar .t .n{max-width:96px}
+  #mhero-userbar .ub-scope{max-width:92px}
 }
 #mhero-userbar .hb-ico{position:relative;display:block;width:18px;height:14px}
 #mhero-userbar .hb-ico::before,#mhero-userbar .hb-ico::after{content:"";position:absolute;left:0;width:18px;height:2px;background:currentColor;border-radius:1px;transition:transform .3s cubic-bezier(.23,1,.32,1),top .3s cubic-bezier(.23,1,.32,1),box-shadow .3s}
@@ -121,11 +126,65 @@ _JS = """
 _ICON = lambda name: f'<svg class="ai" aria-hidden="true"><use href="#i-ub-{name}"/></svg>'
 
 
+def _is_phone_like(raw: str) -> bool:
+    s = re.sub(r"[\s\-()（）]", "", str(raw or "").strip())
+    return bool(_RE_PHONE_PURE.fullmatch(s) or _RE_PHONE_MASKED.fullmatch(s))
+
+
+def _safe_display_name(session) -> str:
+    """严禁展示明文或脱敏手机号：优先展示真实姓名，若为手机号则从猛士联络人反查姓名，否则回退非手机账号名或角色称谓。"""
+    raw_disp = str(getattr(session, "display", "") or "").strip()
+    raw_name = str(getattr(session, "name", "") or "").strip()
+    for cand in (raw_disp, raw_name):
+        m = _RE_NAME_WITH_PHONE.match(cand)
+        if m:
+            head = m.group(1).strip()
+            if head and not _is_phone_like(head):
+                return head
+    if raw_disp and not _is_phone_like(raw_disp):
+        return raw_disp
+    for cand in (raw_disp, raw_name):
+        if cand and _is_phone_like(cand):
+            resolved = _policy.resolve_name_by_phone(cand)
+            if resolved and not _is_phone_like(resolved):
+                return resolved
+    if raw_name and not _is_phone_like(raw_name):
+        return raw_name
+    return ROLE_LABEL.get(getattr(session, "role", ""), "已登录用户")
+
+
+def _scope_badge(session) -> tuple[str, str]:
+    """为督导/门店生成顶栏作用域徽章 (short_label, full_title)。"""
+    role = getattr(session, "role", "")
+    if role == "supervisor":
+        regs = [str(r).strip() for r in (getattr(session, "regions", ()) or ()) if str(r).strip()]
+        if regs:
+            short = regs[0] if len(regs) == 1 else f"{regs[0]}等{len(regs)}区"
+            return short, "、".join(regs)
+    if role == "store":
+        names = [str(n).strip() for n in (getattr(session, "store_names", ()) or ()) if str(n).strip()]
+        codes = [str(c).strip() for c in (getattr(session, "store_codes", ()) or ()) if str(c).strip()]
+        if names:
+            if len(names) == 1:
+                short = re.sub(r"^猛士汽车", "", names[0]).strip() or names[0]
+                return short, names[0]
+            return f"{len(names)}家门店", "、".join(names)
+        if codes:
+            short = codes[0] if len(codes) == 1 else f"{len(codes)}家门店"
+            return short, "、".join(codes)
+    return "", ""
+
+
 def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: str = "") -> str:
     if not session or mode == "off" or getattr(session, "via", "session") != "session":
         return ""
-    name = escape(session.display or session.name or "")
+    name = escape(_safe_display_name(session))
     role = escape(ROLE_LABEL.get(session.role, session.role))
+    scope_short, scope_title = _scope_badge(session)
+    scope_html = (
+        f'<span class="ub-scope" title="{escape(scope_title, quote=True)}">{escape(scope_short)}</span>'
+        if scope_short else ""
+    )
     is_admin = session.role == "admin" and bool(getattr(session, "ga", False))   # 「账号管理」只给全局超级管理员
     items = (f'<a id="mhero-account-link" href="{escape(account_url or cfg.account_url, quote=True)}">'
              f'{_ICON("setting")}账号设置</a>')
@@ -134,7 +193,7 @@ def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: s
                   f'{_ICON("team")}账号管理（管理员）</a>')
     items += f'<hr><a id="mhero-logout-link" href="/_auth/logout">{_ICON("logout")}退出登录</a>'
     who = (f'<div class="who"><span class="n">{name}</span>'
-           f'<span class="r{" ra" if is_admin else ""}">{role}</span></div>')
+           f'<span class="r{" ra" if is_admin else ""}">{role}</span>{scope_html}</div>')
     mini = sprite_only(_UB_ICONS)
     return (f'<style>{_CSS}</style><div id="mhero-userbar" data-mhero-userbar="1">{mini}'
             f'<button type="button" class="hb" aria-label="打开菜单" aria-expanded="false" aria-controls="mhero-userbar-drawer">'
@@ -142,7 +201,7 @@ def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: s
             f'<button type="button" class="t" aria-haspopup="true" aria-expanded="false">'
             f'<span class="ico">{_ICON("user")}</span>'
             f'<span class="n">{name}</span>'
-            f'<span class="r{" ra" if is_admin else ""}">{role}</span>'
+            f'<span class="r{" ra" if is_admin else ""}">{role}</span>{scope_html}'
             f'<svg class="ai c" aria-hidden="true"><use href="#i-ub-caret-down"/></svg></button>'
             f'<div class="mask" aria-hidden="true"></div>'
             f'<div class="dd" id="mhero-userbar-drawer" role="menu">{who}{items}</div></div><script>{_JS}</script>')

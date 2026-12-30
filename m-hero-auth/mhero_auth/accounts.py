@@ -17,11 +17,11 @@ import re
 import threading
 import time
 
-from .casdoor_admin import ROLE_ADMIN, ROLE_READONLY_ADMIN, ROLE_SUPERVISOR, CasdoorAdmin
+from .casdoor_admin import ROLE_ADMIN, ROLE_READONLY_ADMIN, ROLE_STORE, ROLE_SUPERVISOR, CasdoorAdmin
 from .core import APP_IDS, APP_LABEL, APP_ROLE_PREFIX
 from . import roles as _roles
 
-LEVELS = dict(_roles.ROLE_LABEL)        # admin 超级管理员 / readonly_admin 只读管理员 / supervisor 督导 / user 用户
+LEVELS = dict(_roles.ROLE_LABEL)        # admin 超级管理员 / readonly_admin 只读管理员 / supervisor 督导 / store 门店 / user 用户
 RESERVED = {"admin", "root", "built-in", "svc-accounts", "system", "anonymous"}   # never creatable / editable here
 NAME_RE = re.compile(r"^(?:[a-z][a-z0-9._-]{2,31}|1[3-9]\d{9})$")   # lowercase-letter-led name, or an 11-digit mobile number
 MIN_PASSWORD = 10
@@ -55,6 +55,8 @@ class AccountService:
     def r_sup(self): return self.prefix + ROLE_SUPERVISOR
     @property
     def r_ro(self): return self.prefix + ROLE_READONLY_ADMIN
+    @property
+    def r_store(self): return self.prefix + ROLE_STORE
     def r_app(self, a: str): return f"{self.prefix}{APP_ROLE_PREFIX}{a}"
 
     # ------------------------------------------------------------------ read
@@ -71,7 +73,8 @@ class AccountService:
             if n in RESERVED or u.get("isDeleted"):
                 continue
             level = ("admin" if n in members.get(self.r_admin, ()) else "readonly_admin" if n in members.get(self.r_ro, ())
-                     else "supervisor" if n in members.get(self.r_sup, ()) else "user")
+                     else "supervisor" if n in members.get(self.r_sup, ())
+                     else "store" if n in members.get(self.r_store, ()) else "user")
             out.append({"name": n, "display": u.get("displayName") or n, "email": u.get("email") or "",
                         "disabled": bool(u.get("isForbidden")), "level": level, "need_update_password": bool(u.get("needUpdatePassword")),
                         "apps": [a for a in APP_IDS if n in members.get(self.r_app(a), ())], "last_login": u.get("lastSigninTime") or "",
@@ -140,7 +143,7 @@ class AccountService:
         if not NAME_RE.match(name) or name in RESERVED:
             self._deny(actor, "create", name, "用户名需为 11 位手机号，或 3~32 位小写字母开头（只含小写字母/数字/._-），且不能是保留名")
         if level not in LEVELS:
-            self._deny(actor, "create", name, "身份必须是 超级管理员 / 只读管理员 / 督导 / 用户 之一")
+            self._deny(actor, "create", name, "身份必须是 超级管理员 / 只读管理员 / 督导 / 门店 / 用户 之一")
         apps = self._apps(apps)
         try:
             check_password(name, password)
@@ -183,7 +186,7 @@ class AccountService:
 
     def set_level(self, actor: str, name: str, level: str) -> None:
         if level not in LEVELS:
-            self._deny(actor, "set_level", name, "身份必须是 超级管理员 / 只读管理员 / 督导 / 用户 之一")
+            self._deny(actor, "set_level", name, "身份必须是 超级管理员 / 只读管理员 / 督导 / 门店 / 用户 之一")
         with self._lock:
             rows = self.snapshot()
             t = self._find(rows, name)
@@ -203,7 +206,7 @@ class AccountService:
         if app not in APP_IDS:
             self._deny(actor, "set_app_role", name, "未知系统")
         if role and role not in _roles.ROLES:
-            self._deny(actor, "set_app_role", name, "角色必须是 超级管理员 / 只读管理员 / 督导 / 用户 之一，或留空跟随统一身份")
+            self._deny(actor, "set_app_role", name, "角色必须是 超级管理员 / 只读管理员 / 督导 / 门店 / 用户 之一，或留空跟随统一身份")
         if not self.overrides_path:
             self._deny(actor, "set_app_role", name, "未配置系统角色存储路径，暂时无法保存系统角色，请联系管理员")
         t = self._find(self.snapshot(), name)
@@ -248,9 +251,19 @@ class AccountService:
 
     def _set_level_roles(self, name, level):
         # grant the new level BEFORE revoking others so a super admin is never momentarily without any level
-        order = sorted([(self.r_admin, "admin"), (self.r_ro, "readonly_admin"), (self.r_sup, "supervisor")], key=lambda x: x[1] != level)
+        order = sorted(
+            [(self.r_admin, "admin"), (self.r_ro, "readonly_admin"), (self.r_sup, "supervisor"), (self.r_store, "store")],
+            key=lambda x: x[1] != level,
+        )
+        existing_roles = self.c.list_roles()
         for role, lvl in order:
-            self.c.set_membership(role, name, level == lvl)
+            want = (level == lvl)
+            if lvl == "store":
+                if not want and role not in existing_roles:
+                    continue
+                if want and role not in existing_roles and hasattr(self.c, "ensure_role"):
+                    self.c.ensure_role(role, "门店")
+            self.c.set_membership(role, name, want)
 
     def _set_app_roles(self, name, apps):
         for a in APP_IDS:
