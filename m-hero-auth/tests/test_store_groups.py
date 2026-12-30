@@ -330,9 +330,12 @@ def test_lookup_vehicles_owners_batch_readonly_and_graceful_fallback(tmp_path: P
     assert v2["owner_url"] == "https://sso-after-sales.m-hero.com/segments/owners/C200"
 
     assert set(res["by_owner"].keys()) == {"C100", "C300"}
+    assert res["by_owner"]["C100"]["customer_name"] == "张三"
+    assert res["by_owner"]["C100"]["phone"] == "138****1001"
     assert res["by_owner"]["C100"]["region"] == "华中区"
     assert res["by_owner"]["C100"]["owner_url"] == "https://sso-after-sales.m-hero.com/segments/owners/C100"
     assert res["by_owner"]["C300"]["customer_name"] == "王*"
+    assert res["by_owner"]["C300"]["phone"] == "138****1003"
 
     # 3) MHERO_GROUPS_DISABLE=1 时彻底返回空
     monkeypatch.setenv("MHERO_GROUPS_DISABLE", "1")

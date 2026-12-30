@@ -16,6 +16,7 @@ import re
 from typing import Any, Callable
 
 from .core import GATEWAY_HOST
+from .privacy import mask_phone, mask_sensitive_text
 from .heroclaw import (
     BEIJING_TZ,
     DELIVERY_MODE_LABELS,
@@ -89,11 +90,53 @@ def _sanitize_rules_for_ui(
             if oid:
                 entry["open_id"] = oid
             elif ph:
-                entry["phone"] = ph
+                entry["phone"] = mask_phone(ph)
             ui_customs.append(entry)
         rc["custom_recipients"] = ui_customs
         cleaned_rules.append(rc)
     return cleaned_rules
+
+
+def _restore_masked_custom_phones(store: NotifyConfigStore, payload: dict[str, Any]) -> dict[str, Any]:
+    """当编辑规则回传已被 UI 脱敏的外部手机号（如 138****5678）时，静默恢复原有明文手机号供后端投递。"""
+    raw_customs = payload.get("custom_recipients")
+    rid = str(payload.get("id") or "").strip()
+    if not rid or not isinstance(raw_customs, list):
+        return payload
+    existing = store.get_rule(rid)
+    if not existing:
+        return payload
+    existing_customs = [c for c in (existing.get("custom_recipients") or []) if isinstance(c, dict)]
+    by_name_masked: dict[tuple[str, str], str] = {}
+    by_masked: dict[str, str] = {}
+    for ec in existing_customs:
+        eph = normalize_mobile(ec.get("phone") or "")
+        if len(eph) == 11:
+            mp = mask_phone(eph)
+            by_name_masked[(str(ec.get("name") or "").strip(), mp)] = eph
+            by_masked.setdefault(mp, eph)
+    if not by_masked:
+        return payload
+    restored: list[Any] = []
+    changed = False
+    for item in raw_customs:
+        if isinstance(item, dict):
+            ph_s = str(item.get("phone") or item.get("mobile") or "").strip()
+            if "*" in ph_s:
+                nm = str(item.get("name") or "").strip()
+                orig = by_name_masked.get((nm, ph_s)) or by_masked.get(ph_s)
+                if orig:
+                    cp = dict(item)
+                    cp["phone"] = orig
+                    restored.append(cp)
+                    changed = True
+                    continue
+        restored.append(item)
+    if not changed:
+        return payload
+    out = dict(payload)
+    out["custom_recipients"] = restored
+    return out
 
 
 def _sanitize_audit_for_ui(
@@ -105,7 +148,24 @@ def _sanitize_audit_for_ui(
         if not isinstance(item, dict):
             continue
         cp = dict(item)
-        cp["actor"] = resolve_display_name(cp.get("actor") or "管理员", staff_directory=staff_directory)
+        cp["actor"] = mask_sensitive_text(resolve_display_name(cp.get("actor") or "管理员", staff_directory=staff_directory))
+        if cp.get("summary"):
+            cp["summary"] = mask_sensitive_text(cp["summary"])
+        if cp.get("rule_name"):
+            cp["rule_name"] = mask_sensitive_text(cp["rule_name"])
+        out.append(cp)
+    return out
+
+
+def _sanitize_logs_for_ui(logs: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in logs:
+        if not isinstance(item, dict):
+            continue
+        cp = dict(item)
+        for k in ("scene", "recipient_name", "title", "content_preview", "error_message"):
+            if cp.get(k):
+                cp[k] = mask_sensitive_text(cp[k])
         out.append(cp)
     return out
 
@@ -124,7 +184,7 @@ def build_config_payload(
     audit = _sanitize_audit_for_ui(store.list_audit(limit=25), staff_directory)
     allowed_vars, _ = allowed_variables_for_system(store.system_id)
     remote = hc.fetch_recent_logs(limit=12) if hc.enabled else {"logs": [], "summary": {}}
-    logs = remote.get("logs") if isinstance(remote.get("logs"), list) else []
+    logs = _sanitize_logs_for_ui(remote.get("logs") if isinstance(remote.get("logs"), list) else [])
     summary = remote.get("summary") if isinstance(remote.get("summary"), dict) else {}
 
     enabled_cnt = sum(1 for r in rules if r.get("enabled"))
@@ -185,6 +245,7 @@ def handle_save_rule(
         return 403, {"ok": False, "error": "当前账号无权修改通知规则"}
     if not isinstance(payload, dict):
         return 400, {"ok": False, "error": "提交的数据格式无效"}
+    payload = _restore_masked_custom_phones(store, payload)
     errors = validate_notify_rule_payload(payload, system_id=store.system_id)
     if errors:
         return 400, {"ok": False, "error": errors[0], "errors": errors}
@@ -359,24 +420,34 @@ def handle_test_rule(
             )
             res_ok = bool(res.get("ok", True))
             if not res_ok:
-                err_msg = str(res.get("error") or "测试发送未成功")
+                err_msg = mask_sensitive_text(str(res.get("error") or "测试发送未成功"))
                 return (502 if not dry_run else 200), {
                     "ok": False,
                     "dry_run": dry_run,
                     "error": err_msg,
-                    "rendered": {"title": title, "body": body, "todo_summary": todo_summary, "delivery_mode": mode},
+                    "rendered": {
+                        "title": mask_sensitive_text(title),
+                        "body": mask_sensitive_text(body),
+                        "todo_summary": mask_sensitive_text(todo_summary),
+                        "delivery_mode": mode,
+                    },
                     "heroclaw": res,
                 }
             return 200, {
                 "ok": True,
                 "dry_run": dry_run,
-                "rendered": {"title": title, "body": body, "todo_summary": todo_summary, "delivery_mode": mode},
+                "rendered": {
+                    "title": mask_sensitive_text(title),
+                    "body": mask_sensitive_text(body),
+                    "todo_summary": mask_sensitive_text(todo_summary),
+                    "delivery_mode": mode,
+                },
                 "heroclaw": res,
                 "message": "演练记录已登记至 HeroClaw 通知控制台" if dry_run else f"已向 {recip_name} 发送测试通知",
             }
         except Exception as exc:  # noqa: BLE001
             if not dry_run:
-                return 502, {"ok": False, "error": f"测试发送未成功：{exc}"}
+                return 502, {"ok": False, "error": f"测试发送未成功：{mask_sensitive_text(str(exc))}"}
 
     return 200, {
         "ok": True,

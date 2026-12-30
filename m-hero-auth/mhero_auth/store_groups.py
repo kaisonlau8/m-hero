@@ -22,6 +22,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
 
+from .privacy import mask_phone
+
 DEFAULT_EXPORT_PATH = "/home/ubuntu/m-hero-run/data/store-groups/store_groups.json"
 DEFAULT_GROUPS_DB_PATH = "/home/ubuntu/m-hero-run/data/store-groups/store_groups.sqlite3"
 DEFAULT_PUBLIC_BASE_URL = "https://sso-after-sales.m-hero.com"
@@ -615,7 +617,7 @@ def lookup_vehicles_owners(
                     rec = {
                         "owner_id": oid,
                         "customer_name": cname,
-                        "phone": str(row["phone"] or "").strip(),
+                        "phone": mask_phone(row["phone"]),
                         "store_code": str(row["primary_store_code"] or "").strip(),
                         "store_name": str(row["primary_store_name"] or "").strip(),
                         "region": normalize_region(row["primary_region"]),
