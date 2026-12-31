@@ -609,7 +609,7 @@ class FeishuTodoClient:
         clean_origin_url = (eff_origin_url or "").strip()
         if clean_origin_name or clean_origin_url:
             origin_obj: dict[str, Any] = {
-                "platform_i18n_name": {"zh_cn": clean_origin_name or system or "猛士服务系统"},
+                "platform_i18n_name": {"zh_cn": clean_origin_name or system or "猛士售后智能管理"},
             }
             if clean_origin_url:
                 origin_obj["href"] = {

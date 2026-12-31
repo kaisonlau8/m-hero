@@ -238,6 +238,9 @@ def _normalize_policy_doc(raw: Any) -> dict[str, Any]:
             }
             if g_role in _roles.ROLES:
                 entry_out["global_role"] = g_role
+            ro_apps = [a for a in _normalize_apps(cfg.get("readonly_apps")) if a != "hub"]
+            if ro_apps:
+                entry_out["readonly_apps"] = ro_apps
             accounts[uname] = entry_out
         doc["accounts"] = accounts
     return doc
@@ -345,8 +348,9 @@ def save_account_binding(
     use_template_apps: bool | None = None,
     custom_apps: Iterable[str] | None = None,
     global_role: str | None = None,
+    readonly_apps: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """原子更新单个账号的区域/门店作用域绑定、全局角色镜像与系统模板开关。"""
+    """原子更新单个账号的区域/门店作用域绑定、全局角色镜像、系统模板开关与单系统只读约束。"""
     uname = str(username or "").strip().lower()
     if not uname:
         raise ValueError("用户名不能为空")
@@ -354,6 +358,10 @@ def save_account_binding(
         bad = [a for a in custom_apps if a not in _ALL_APP_IDS]
         if bad:
             raise ValueError("未知系统：" + ",".join(bad))
+    if readonly_apps is not None:
+        bad_ro = [a for a in readonly_apps if a not in _ALL_APP_IDS]
+        if bad_ro:
+            raise ValueError("未知系统：" + ",".join(bad_ro))
     if global_role is not None and global_role != "" and global_role not in _roles.ROLES:
         raise ValueError(f"无效角色：{global_role}")
 
@@ -375,10 +383,132 @@ def save_account_binding(
                 cur["global_role"] = global_role
             else:
                 cur.pop("global_role", None)
+        if readonly_apps is not None:
+            clean_ro = [a for a in _normalize_apps(readonly_apps) if a != "hub"]
+            if clean_ro:
+                cur["readonly_apps"] = clean_ro
+            else:
+                cur.pop("readonly_apps", None)
         doc["accounts"][uname] = cur
 
     updated = _atomic_update_policy(path, _mutate)
     return dict(updated["accounts"][uname])
+
+
+_READONLY_SENSITIVE_APPS: frozenset[str] = frozenset({"district", "heroclaw", "groups"})
+
+
+def grant_readonly_apps(
+    path: str,
+    username: str,
+    new_apps: Iterable[str],
+    *,
+    current_role: str = "user",
+    current_apps: Iterable[str] = (),
+    overrides_path: str | None = None,
+) -> dict[str, Any]:
+    """为单个账号安全叠加开通只读业务系统，绝不误授予任何写权限。
+
+    行为保证：
+    1. 保留账号既有可访问系统，并追加 `new_apps`（自动包含 `hub`），写入 `use_template_apps=False` + `custom_apps`；
+    2. 对所有新开通系统（以及非超管角色申请 `district`/`heroclaw`/`groups` 等敏感管理类系统时）写入 `readonly_apps` 只读约束；
+    3. 当存在 `overrides_path`（显式传入、环境变量 `MHERO_AUTH_ROLE_OVERRIDES_FILE` 或同目录已有 `auth-role-overrides.json`）时，
+       同步写入单系统只读角色覆写（`supervisor` 降为 `readonly_admin`、`user` 申请 `district` 设为只读 `readonly_admin`、
+       `user`/`store` 其余系统保持只读原角色，绝不越权提权或授予写权限）。
+    """
+    uname = str(username or "").strip().lower()
+    if not uname:
+        raise ValueError("用户名不能为空")
+    role = current_role if current_role in _roles.ROLES else "user"
+    raw_new = [str(a or "").strip() for a in (new_apps or ()) if str(a or "").strip()]
+    bad = [a for a in raw_new if a not in _ALL_APP_IDS]
+    if bad:
+        raise ValueError("未知系统：" + ",".join(bad))
+    clean_new = [a for a in _normalize_apps(raw_new) if a != "hub"]
+    if not clean_new:
+        raise ValueError("请至少指定一个有效系统")
+
+    result_box: dict[str, Any] = {}
+
+    def _mutate(doc: dict[str, Any]) -> None:
+        cur = dict(
+            doc["accounts"].get(uname)
+            or {"regions": [], "store_codes": [], "use_template_apps": True, "custom_apps": []}
+        )
+        eff_role = str(cur.get("global_role") or role)
+        if eff_role not in _roles.ROLES:
+            eff_role = "user"
+        if cur.get("use_template_apps", True):
+            tpl_apps = list(doc["role_templates"][eff_role]["apps"])
+            prev_apps = _normalize_apps([*tpl_apps, *(current_apps or ())])
+        else:
+            prev_apps = _normalize_apps([*(cur.get("custom_apps") or ()), *(current_apps or ())])
+        prev_set = set(prev_apps)
+        added_apps = [a for a in clean_new if a not in prev_set]
+        merged_apps = _normalize_apps([*prev_apps, *clean_new, "hub"])
+
+        cur["use_template_apps"] = False
+        cur["custom_apps"] = merged_apps
+
+        existing_ro = [a for a in _normalize_apps(cur.get("readonly_apps")) if a != "hub"]
+        new_ro_targets: list[str] = []
+        if eff_role != "admin":
+            for a in clean_new:
+                if a in added_apps or (eff_role == "supervisor" and a in _READONLY_SENSITIVE_APPS):
+                    new_ro_targets.append(a)
+            merged_ro = [a for a in _normalize_apps([*existing_ro, *new_ro_targets]) if a != "hub"]
+            if merged_ro:
+                cur["readonly_apps"] = merged_ro
+        else:
+            merged_ro = existing_ro
+
+        doc["accounts"][uname] = cur
+        result_box["eff_role"] = eff_role
+        result_box["added_apps"] = added_apps
+        result_box["apps"] = merged_apps
+        result_box["readonly_apps"] = merged_ro
+        result_box["new_ro_targets"] = new_ro_targets
+
+    updated = _atomic_update_policy(path, _mutate)
+
+    eff_ov_path = ""
+    if overrides_path is not None:
+        eff_ov_path = str(overrides_path).strip()
+    else:
+        env_ov = _roles.overrides_path()
+        if env_ov:
+            eff_ov_path = env_ov
+        elif path:
+            sibling = os.path.join(os.path.dirname(os.path.abspath(path)), "auth-role-overrides.json")
+            if os.path.isfile(sibling):
+                eff_ov_path = sibling
+
+    overrides_written: dict[str, str] = {}
+    eff_role = result_box["eff_role"]
+    if eff_ov_path and eff_role != "admin":
+        for app_id in result_box["new_ro_targets"]:
+            if eff_role == "supervisor":
+                target_role = "readonly_admin"
+            elif eff_role == "user" and app_id == "district":
+                target_role = "readonly_admin"
+            elif eff_role == "readonly_admin":
+                target_role = "readonly_admin"
+            elif eff_role == "store":
+                target_role = "store"
+            else:
+                target_role = "user"
+            _roles.write_override(eff_ov_path, uname, app_id, target_role)
+            overrides_written[app_id] = target_role
+
+    return {
+        "username": uname,
+        "role": eff_role,
+        "apps": list(result_box["apps"]),
+        "added_apps": list(result_box["added_apps"]),
+        "readonly_apps": list(result_box["readonly_apps"]),
+        "overrides_written": overrides_written,
+        "binding": dict(updated["accounts"][uname]),
+    }
 
 
 def delete_account_binding(path: str, username: str) -> None:
@@ -422,6 +552,9 @@ def get_account_binding(username: str, path: str | None = None) -> dict[str, Any
     g_role = str(rec.get("global_role") or "")
     if g_role in _roles.ROLES:
         out["global_role"] = g_role
+    ro_apps = [a for a in _normalize_apps(rec.get("readonly_apps")) if a != "hub"]
+    if ro_apps:
+        out["readonly_apps"] = ro_apps
     return out
 
 

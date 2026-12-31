@@ -14,7 +14,9 @@ from .core import (  # noqa: F401
     clear_sso_cookie,
     is_allowed_return_url,
     mint_sso_ticket,
+    sign_action_token,
     sign_sso_token,
+    verify_action_token,
     verify_sso_ticket,
     verify_sso_token,
 )
@@ -34,6 +36,7 @@ from .policy import (  # noqa: F401
     delete_account_binding,
     get_account_binding,
     get_role_template_apps,
+    grant_readonly_apps,
     load_policy,
     lookup_contacts_supervisor_regions,
     normalize_region,

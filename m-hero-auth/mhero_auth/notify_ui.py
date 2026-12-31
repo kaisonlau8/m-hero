@@ -1040,7 +1040,9 @@ _PANEL_JS = r"""
   }
 
   function toast(type, msg) {
-    if (window.AntFeedback && AntFeedback.message && AntFeedback.message[type]) {
+    if (window.MheroFeedback && typeof MheroFeedback.toast === 'function') {
+      MheroFeedback.toast(msg, type);
+    } else if (window.AntFeedback && AntFeedback.message && AntFeedback.message[type]) {
       AntFeedback.message[type](msg);
     } else if (window.antd && antd.message && antd.message[type]) {
       antd.message[type](msg);

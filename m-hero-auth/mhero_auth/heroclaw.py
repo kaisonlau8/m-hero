@@ -93,37 +93,182 @@ def normalize_mobile(phone: Any) -> str:
     return digits
 
 
+_CARD_BUTTON_TYPES = frozenset({"primary", "danger", "default"})
+_TRAILING_URL_LINE_RE = re.compile(
+    r"^(?:(?P<label>[^:\n：]{1,24})\s*[:：]\s*)?(?P<url>https?://[^\s<>\"'）】\]]+)\s*$"
+)
+
+
+def normalize_card_buttons(
+    buttons: Sequence[dict[str, Any]] | None,
+    *,
+    base_url: str = "",
+) -> list[dict[str, str]]:
+    """标准化飞书交互卡片按钮列表：[{\"label\": ..., \"url\": ..., \"type\": \"primary\"|\"danger\"|\"default\"}]。"""
+    if not buttons:
+        return []
+    eff_base = public_base_url(base_url)
+    out: list[dict[str, str]] = []
+    for item in buttons:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("text") or "").strip()[:40]
+        raw_url = str(item.get("url") or "").strip()
+        if raw_url.startswith("/"):
+            eff_url = f"{eff_base}{raw_url}"
+        elif raw_url.startswith(("http://", "https://")):
+            eff_url = raw_url
+        else:
+            continue
+        if not label:
+            label = "查看详情"
+        raw_type = str(item.get("type") or "default").strip().lower()
+        btn_type = "danger" if raw_type in ("danger", "red") else ("primary" if raw_type == "primary" else "default")
+        out.append({"label": label, "url": eff_url, "type": btn_type})
+    return out
+
+
+def build_card_action_blocks(
+    buttons: Sequence[dict[str, Any]] | None,
+    *,
+    max_per_row: int = 3,
+    base_url: str = "",
+) -> list[dict[str, Any]]:
+    """将按钮列表按每行最多 3 个自动分行，渲染为带 multi_url 的飞书标准 action 块。"""
+    norm = normalize_card_buttons(buttons, base_url=base_url)
+    if not norm:
+        return []
+    step = max(1, int(max_per_row or 3))
+    blocks: list[dict[str, Any]] = []
+    for i in range(0, len(norm), step):
+        row = norm[i : i + step]
+        actions = []
+        for btn in row:
+            u = btn["url"]
+            actions.append(
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": btn["label"]},
+                    "type": btn["type"],
+                    "url": u,
+                    "multi_url": {
+                        "url": u,
+                        "pc_url": u,
+                        "android_url": u,
+                        "ios_url": u,
+                    },
+                }
+            )
+        blocks.append({"tag": "action", "actions": actions})
+    return blocks
+
+
+def extract_trailing_system_url(text: str) -> tuple[str, str, str]:
+    """检测并剥离正文末尾裸露的系统链接行，返回 `(cleaned_body, extracted_url, extracted_label)`。"""
+    raw = str(text or "")
+    lines = raw.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return raw.strip(), "", ""
+    m = _TRAILING_URL_LINE_RE.match(lines[-1].strip())
+    if not m:
+        return raw.strip(), "", ""
+    url = str(m.group("url") or "").strip()
+    label = str(m.group("label") or "").strip()
+    cleaned = "\n".join(lines[:-1]).rstrip()
+    return cleaned, url, label
+
+
+def format_buttons_fallback_text(
+    title: str,
+    body: str,
+    buttons: Sequence[dict[str, Any]] | None = None,
+) -> str:
+    """卡片发送失败时的纯文本兜底格式，完整保留标题、正文与全部按钮文案及跳转链接。"""
+    parts: list[str] = []
+    t = str(title or "").strip()
+    b = str(body or "").strip()
+    if t and not b.startswith(t) and f"【{t}】" not in b:
+        parts.append(f"【{t}】")
+    if b:
+        parts.append(b)
+    norm = normalize_card_buttons(buttons)
+    joined_so_far = "\n".join(parts)
+    for btn in norm:
+        u = btn["url"]
+        if u not in joined_so_far:
+            parts.append(f"{btn['label']}：{u}")
+            joined_so_far += "\n" + u
+    return "\n".join(parts).strip() or t or "业务提醒"
+
+
 def build_simple_feishu_card(
     title: str,
     body_md: str,
     *,
     template: str = "blue",
-    footer: str = "猛士服务运营 · HeroClaw",
+    footer: str = "猛士售后智能管理 · HeroClaw",
     button_text: str = "",
     button_url: str = "",
     action_url: str = "",
     action_label: str = "",
+    buttons: Sequence[dict[str, Any]] | None = None,
+    link_url: str = "",
+    detail_url: str = "",
+    link_label: str = "",
+    base_url: str = "",
 ) -> dict[str, Any]:
-    """将标题与正文模板组装为标准飞书交互卡片。"""
-    elements: list[dict[str, Any]] = [
-        {"tag": "div", "text": {"tag": "lark_md", "content": str(body_md or "").strip() or "—"}},
-    ]
-    eff_url = str(action_url or button_url or "").strip()
-    eff_label = str(action_label or button_text or "").strip() or ("前往处理" if eff_url else "")
-    if eff_label and eff_url:
-        elements.append(
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": eff_label},
-                        "type": "primary",
-                        "url": eff_url,
-                    }
-                ],
-            }
+    """将标题、正文与原生交互按钮列表组装为标准飞书交互卡片。
+
+    按钮解析优先级：
+    1. 显式传入 `buttons`（每行最多 3 个，超 3 个自动分行，使用 `multi_url` 兼容桌面/移动端）；
+    2. 未传 `buttons` 但传入 `action_url` / `button_url` / `link_url` / `detail_url` 时，自动渲染单个 `primary` 按钮（默认「查看详情」）；
+    3. 均未传入但正文末尾包含裸链接时，自动剥离裸链接并转为标准「查看详情」按钮。
+    """
+    raw_body = str(body_md or "").strip()
+    cleaned_body, trailing_url, trailing_label = extract_trailing_system_url(raw_body)
+    norm_buttons = normalize_card_buttons(buttons, base_url=base_url)
+    eff_url = str(action_url or button_url or link_url or detail_url or "").strip()
+    if eff_url.startswith("/"):
+        eff_url = f"{public_base_url(base_url)}{eff_url}"
+
+    # 若正文末尾裸链接已被按钮承接（显式或自动提取），剥离正文末尾裸链接避免难看重复
+    if trailing_url and (
+        norm_buttons
+        or eff_url
+    ):
+        button_urls = {b["url"] for b in norm_buttons}
+        if not eff_url or trailing_url == eff_url or trailing_url in button_urls:
+            display_body = cleaned_body or raw_body
+        else:
+            display_body = raw_body
+    elif trailing_url:
+        display_body = cleaned_body or raw_body
+        eff_url = trailing_url
+    else:
+        display_body = raw_body
+
+    if norm_buttons:
+        action_blocks = build_card_action_blocks(norm_buttons, max_per_row=3, base_url=base_url)
+    else:
+        eff_label = str(action_label or button_text or link_label or trailing_label or "").strip() or (
+            "查看详情" if eff_url else ""
         )
+        action_blocks = (
+            build_card_action_blocks(
+                [{"label": eff_label, "url": eff_url, "type": "primary"}],
+                max_per_row=3,
+                base_url=base_url,
+            )
+            if (eff_label and eff_url)
+            else []
+        )
+
+    elements: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "lark_md", "content": display_body or "—"}},
+    ]
+    elements.extend(action_blocks)
     if footer:
         elements.append(
             {
@@ -139,6 +284,9 @@ def build_simple_feishu_card(
         },
         "elements": elements,
     }
+
+
+build_feishu_card = build_simple_feishu_card
 
 
 def public_base_url(override: str = "") -> str:
@@ -307,17 +455,23 @@ def ensure_card_action_button(
     card: dict[str, Any],
     action_url: str,
     action_label: str = "前往处理",
+    *,
+    buttons: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """确保飞书交互卡片底部带有可点击跳转按钮（已有按钮时原样保留，不覆写自定义按钮）。"""
     out = copy.deepcopy(card) if isinstance(card, dict) else {}
+    norm_buttons = normalize_card_buttons(buttons)
     url = str(action_url or "").strip()
     label = str(action_label or "").strip() or "前往处理"
-    if not url:
+    if not norm_buttons and not url:
         return out
 
     # 兼容 webhook 文本载荷 {"msg_type": "text", "content": {"text": "..."}}
     if str(out.get("msg_type") or "").strip().lower() == "text" and isinstance(out.get("content"), dict):
-        out["content"]["text"] = ensure_text_action_link(str(out["content"].get("text") or ""), url, label)
+        if norm_buttons:
+            out["content"]["text"] = format_buttons_fallback_text("", str(out["content"].get("text") or ""), norm_buttons)
+        else:
+            out["content"]["text"] = ensure_text_action_link(str(out["content"].get("text") or ""), url, label)
         return out
 
     if card_has_action_button(out):
@@ -329,35 +483,33 @@ def ensure_card_action_button(
         if not isinstance(elems, list):
             elems = []
             target["body"]["elements"] = elems
-        elems.append(
-            {
-                "tag": "button",
-                "type": "primary",
-                "text": {"tag": "plain_text", "content": label},
-                "behaviors": [{"type": "open_url", "default_url": url}],
-            }
-        )
+        btn_items = norm_buttons or [{"label": label, "url": url, "type": "primary"}]
+        for b in btn_items:
+            elems.append(
+                {
+                    "tag": "button",
+                    "type": b["type"],
+                    "text": {"tag": "plain_text", "content": b["label"]},
+                    "behaviors": [{"type": "open_url", "default_url": b["url"]}],
+                }
+            )
         return out
 
-    action_block = {
-        "tag": "action",
-        "actions": [
-            {
-                "tag": "button",
-                "type": "primary",
-                "text": {"tag": "plain_text", "content": label},
-                "url": url,
-            }
-        ],
-    }
+    action_blocks = build_card_action_blocks(
+        norm_buttons or [{"label": label, "url": url, "type": "primary"}],
+        max_per_row=3,
+    )
     elems = target.get("elements")
     if not isinstance(elems, list):
-        target["elements"] = [action_block]
+        target["elements"] = list(action_blocks)
         return out
     if elems and isinstance(elems[-1], dict) and str(elems[-1].get("tag") or "").strip().lower() == "note":
-        elems.insert(len(elems) - 1, action_block)
+        idx = len(elems) - 1
+        for block in action_blocks:
+            elems.insert(idx, block)
+            idx += 1
     else:
-        elems.append(action_block)
+        elems.extend(action_blocks)
     return out
 
 
@@ -2425,6 +2577,9 @@ class HeroClawClient:
         text: str = "",
         card: dict[str, Any] | None = None,
         post: dict[str, Any] | None = None,
+        buttons: Sequence[dict[str, Any]] | None = None,
+        link_url: str = "",
+        detail_url: str = "",
         file_path: str | Path | None = None,
         file_name: str = "",
         file_bytes: bytes | None = None,
@@ -2437,7 +2592,8 @@ class HeroClawClient:
         eff_scene = str(scene or ctx.get("scene") or "").strip()
         eff_rule_id = str(rule_id or ctx.get("rule_id") or "").strip()
         eff_event_type = str(event_type or ctx.get("event_type") or "").strip()
-        raw_action_url = str(action_url or ctx.get("action_url") or "").strip()
+        eff_link_url = str(link_url or detail_url or "").strip()
+        raw_action_url = str(action_url or eff_link_url or ctx.get("action_url") or "").strip()
         raw_action_label = str(action_label or ctx.get("action_label") or "").strip()
         if not raw_action_url and isinstance(todo, dict):
             raw_action_url = str(todo.get("action_url") or todo.get("origin_url") or "").strip()
@@ -2460,9 +2616,19 @@ class HeroClawClient:
         eff_store_code = str(store_code or ctx.get("store_code") or "").strip()
         eff_store_name = str(store_name or ctx.get("store_name") or "").strip()
         eff_biz_key = str(biz_key or ctx.get("biz_key") or "").strip()
+        norm_buttons = normalize_card_buttons(buttons)
 
         eff_text = str(text or "")
-        if channel in ("notify", "both") and sub_type in ("text", "chat_text") and card is None and post is None and file_path is None and file_bytes is None:
+        if (
+            channel in ("notify", "both")
+            and sub_type in ("text", "chat_text")
+            and card is None
+            and post is None
+            and file_path is None
+            and file_bytes is None
+            and not norm_buttons
+            and not eff_link_url
+        ):
             eff_text = ensure_text_action_link(eff_text, eff_url, eff_label)
 
         payload: dict[str, Any] = {
@@ -2490,8 +2656,14 @@ class HeroClawClient:
             "dry_run": bool(dry_run),
             "event_uid": str(event_uid or "").strip(),
         }
+        if norm_buttons:
+            payload["buttons"] = norm_buttons
+        if link_url:
+            payload["link_url"] = str(link_url).strip()
+        if detail_url:
+            payload["detail_url"] = str(detail_url).strip()
         if card is not None:
-            payload["card"] = ensure_card_action_button(card, eff_url, eff_label)
+            payload["card"] = ensure_card_action_button(card, eff_url, eff_label, buttons=norm_buttons or None)
         if post is not None:
             payload["post"] = ensure_post_action_link(post, eff_url, eff_label)
         if file_path is not None:
@@ -2524,6 +2696,9 @@ class HeroClawClient:
         event_type: str = "",
         action_url: str = "",
         action_label: str = "",
+        buttons: Sequence[dict[str, Any]] | None = None,
+        link_url: str = "",
+        detail_url: str = "",
         title: str = "",
         recipient_name: str = "",
         recipient_role: str = "",
@@ -2541,6 +2716,9 @@ class HeroClawClient:
             event_type=event_type,
             action_url=action_url,
             action_label=action_label,
+            buttons=buttons,
+            link_url=link_url,
+            detail_url=detail_url,
             open_id=open_id,
             phone=phone,
             recipient_name=recipient_name,
@@ -2565,6 +2743,9 @@ class HeroClawClient:
         event_type: str = "",
         action_url: str = "",
         action_label: str = "",
+        buttons: Sequence[dict[str, Any]] | None = None,
+        link_url: str = "",
+        detail_url: str = "",
         title: str = "",
         recipient_name: str = "",
         recipient_role: str = "",
@@ -2582,6 +2763,9 @@ class HeroClawClient:
             event_type=event_type,
             action_url=action_url,
             action_label=action_label,
+            buttons=buttons,
+            link_url=link_url,
+            detail_url=detail_url,
             open_id=open_id,
             phone=phone,
             recipient_name=recipient_name,
@@ -2641,6 +2825,9 @@ class HeroClawClient:
         event_type: str = "",
         action_url: str = "",
         action_label: str = "",
+        buttons: Sequence[dict[str, Any]] | None = None,
+        link_url: str = "",
+        detail_url: str = "",
         title: str = "",
         biz_key: str = "",
     ) -> dict[str, Any]:
@@ -2652,6 +2839,9 @@ class HeroClawClient:
             event_type=event_type,
             action_url=action_url,
             action_label=action_label,
+            buttons=buttons,
+            link_url=link_url,
+            detail_url=detail_url,
             chat_id=chat_id,
             recipient_name="飞书群组",
             recipient_role="group",
@@ -2670,6 +2860,9 @@ class HeroClawClient:
         event_type: str = "",
         action_url: str = "",
         action_label: str = "",
+        buttons: Sequence[dict[str, Any]] | None = None,
+        link_url: str = "",
+        detail_url: str = "",
         title: str = "",
         biz_key: str = "",
     ) -> dict[str, Any]:
@@ -2681,6 +2874,9 @@ class HeroClawClient:
             event_type=event_type,
             action_url=action_url,
             action_label=action_label,
+            buttons=buttons,
+            link_url=link_url,
+            detail_url=detail_url,
             chat_id=chat_id,
             recipient_name="飞书群组",
             recipient_role="group",
@@ -2699,6 +2895,9 @@ class HeroClawClient:
         event_type: str = "",
         action_url: str = "",
         action_label: str = "",
+        buttons: Sequence[dict[str, Any]] | None = None,
+        link_url: str = "",
+        detail_url: str = "",
         title: str = "",
         biz_key: str = "",
     ) -> dict[str, Any]:
@@ -2711,6 +2910,9 @@ class HeroClawClient:
             event_type=event_type,
             action_url=action_url,
             action_label=action_label,
+            buttons=buttons,
+            link_url=link_url,
+            detail_url=detail_url,
             webhook_url=webhook_url,
             recipient_name="飞书群组机器人",
             recipient_role="group",

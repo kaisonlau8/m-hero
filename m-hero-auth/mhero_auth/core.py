@@ -86,6 +86,7 @@ def _csv(v: str | None) -> list[str]:
 SSO_COOKIE_DEFAULT = "mh_sso"
 _SSO_TOKEN_PREFIX = "mhero_sso_v1"
 _SSO_TICKET_PREFIX = "mhero_sso_ticket_v1"
+_ACTION_TOKEN_PREFIX = "mhero_action_v1"
 _CONSUMED_TICKETS_LOCK = threading.Lock()
 _CONSUMED_TICKETS: dict[str, float] = {}
 
@@ -163,6 +164,88 @@ def verify_sso_ticket(sso_secret: str, ticket: str, *, now: float | None = None)
                 return None
             _CONSUMED_TICKETS[jti] = exp
         return dict(data)
+    except Exception:
+        return None
+
+
+def sign_action_token(
+    sso_secret: str,
+    action: str,
+    target_id: str,
+    *,
+    ttl: int = 72 * 3600,
+    extra: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> str:
+    """使用 MHERO_AUTH_SSO_SECRET 签发防伪造 HMAC-SHA256 卡片操作令牌（需配合超管登录态双重认证）。"""
+    if not sso_secret:
+        raise ValueError("sso_secret is required")
+    act = str(action or "").strip()
+    tid = str(target_id or "").strip()
+    if not act or not tid:
+        raise ValueError("action and target_id are required")
+    cur = time.time() if now is None else float(now)
+    envelope: dict[str, Any] = {
+        "typ": "action_token",
+        "act": act,
+        "tid": tid,
+        "iat": cur,
+        "exp": cur + max(1, int(ttl)),
+    }
+    if extra:
+        envelope["extra"] = dict(extra)
+    body = _b64e(json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    mac = hmac.new(
+        sso_secret.encode("utf-8"),
+        (_ACTION_TOKEN_PREFIX + "." + body).encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return body + "." + _b64e(mac)
+
+
+def verify_action_token(
+    sso_secret: str,
+    token: str,
+    *,
+    expected_action: str | None = None,
+    expected_target: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """校验卡片操作令牌的 HMAC 签名、有效期与预期 action/target_id；失败返回 None。"""
+    if not sso_secret or not token or "." not in token:
+        return None
+    try:
+        body, mac = token.rsplit(".", 1)
+        exp_mac = hmac.new(
+            sso_secret.encode("utf-8"),
+            (_ACTION_TOKEN_PREFIX + "." + body).encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(_b64e(exp_mac), mac):
+            return None
+        env = json.loads(_b64d(body))
+        if not isinstance(env, dict) or env.get("typ") != "action_token":
+            return None
+        cur = time.time() if now is None else float(now)
+        exp = float(env.get("exp") or 0)
+        if exp <= cur:
+            return None
+        act = str(env.get("act") or "").strip()
+        tid = str(env.get("tid") or "").strip()
+        if not act or not tid:
+            return None
+        if expected_action is not None and act != str(expected_action).strip():
+            return None
+        if expected_target is not None and tid != str(expected_target).strip():
+            return None
+        extra_raw = env.get("extra")
+        return {
+            "action": act,
+            "target_id": tid,
+            "iat": float(env.get("iat") or 0),
+            "exp": exp,
+            "extra": dict(extra_raw) if isinstance(extra_raw, dict) else {},
+        }
     except Exception:
         return None
 
@@ -615,6 +698,12 @@ class Authenticator:
         else:
             binding = {"regions": [], "store_codes": [], "use_template_apps": True, "custom_apps": [], "global_role": ""}
         s.role = effective_role(g_role, s.name, self.cfg.app_id, global_admin=s.ga, path=self.cfg.overrides_file)
+        ro_apps = set(binding.get("readonly_apps") or ())
+        if not s.ga and self.cfg.app_id in ro_apps:
+            if s.role in ("admin", "supervisor"):
+                s.role = "readonly_admin"
+            elif s.role == "user" and self.cfg.app_id == "district":
+                s.role = "readonly_admin"
         if s.role == "supervisor" or g_role == "supervisor":
             s.regions = _policy.resolve_supervisor_regions(
                 s.name,
