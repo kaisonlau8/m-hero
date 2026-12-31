@@ -257,9 +257,9 @@ def test_shared_sso_cookie_cross_app_zero_redirect_real_time_role_upgrade_and_ti
     rev_file.write_text(json.dumps({"13800009999": clk() + 1}), encoding="utf-8")
     dec_rev = cleaner_auth.authorize(Request("GET", "/groups", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok_long}, {}))
     assert dec_rev.kind == "redirect" and dec_rev.location == "/_auth/login?next=%2Fgroups"
-    # 子系统 /_auth/login 在网关下拼接前缀 /timeout/groups 并跳至根 /_auth/login
+    # 子系统 /_auth/login 在网关下使用绝对地址跳统一网关根 /_auth/login（避免 Nginx proxy_redirect 重写形成循环）
     dec_login = cleaner_auth.authorize(Request("GET", "/_auth/login", {"host": GATEWAY_HOST}, {}, {"next": "/groups"}))
-    assert dec_login.kind == "redirect" and dec_login.location == "/_auth/login?next=%2Ftimeout%2Fgroups"
+    assert dec_login.kind == "redirect" and dec_login.location == f"https://{GATEWAY_HOST}/_auth/login?next=%2Ftimeout%2Fgroups"
     # 旧独立子域 /_auth/login 跳 Hub 全量 URL；ticket 回调签发本地 mh_cleaner Cookie
     dec_old = cleaner_auth.authorize(Request("GET", "/_auth/login", {"host": "store-timeout-cleaner.41box.com"}, {}, {"next": "/groups"}))
     assert dec_old.kind == "redirect" and "https://sso-after-sales.m-hero.com/_auth/login?next=" in dec_old.location
@@ -268,11 +268,28 @@ def test_shared_sso_cookie_cross_app_zero_redirect_real_time_role_upgrade_and_ti
     assert dec_cb.kind == "redirect" and dec_cb.location == "/groups"
     assert any(c.startswith("mh_cleaner=") for c in dec_cb.set_cookies)
 
-    # 6) 子系统 /_auth/logout 清理 mh_cleaner + mh_sso 并跳回根 /_auth/logout
+    # 6) 子系统 /_auth/logout 清理 mh_cleaner + mh_sso 并以绝对地址跳统一网关 /_auth/logout（免疫 proxy_redirect）
     dec_lo = cleaner_auth.authorize(Request("GET", "/_auth/logout", {"host": GATEWAY_HOST}, {"mh_sso": tok_long}, {}))
-    assert dec_lo.kind == "redirect" and dec_lo.location == "/_auth/logout"
+    assert dec_lo.kind == "redirect" and dec_lo.location == f"https://{GATEWAY_HOST}/_auth/logout"
     assert any(c.startswith("mh_cleaner=;") for c in dec_lo.set_cookies)
     assert any(c.startswith("mh_sso=;") for c in dec_lo.set_cookies)
+
+    # 7) feishu_otp 模式下顶栏 userbar「账号设置」统一指向黄页 /account（绝不跳 Casdoor 旧改密页）
+    from mhero_auth.userbar import userbar_html
+    bar_gw = userbar_html(dec_up.session, cleaner_auth.cfg, "on", host_header=GATEWAY_HOST)
+    assert f'href="https://{GATEWAY_HOST}/account"' in bar_gw
+    assert "sso-m-hero.41box.com" not in bar_gw
+    old_cfg = AuthConfig(
+        app_name="cleaner",
+        mode="on",
+        login_mode="feishu_otp",
+        base_url="https://store-timeout-cleaner.41box.com",
+        session_secret="C" * 48,
+        sso_secret=sso_sec,
+        hub_url="https://oa-m-hero.41box.com",
+    )
+    bar_old = userbar_html(dec_up.session, old_cfg, "on", host_header="store-timeout-cleaner.41box.com")
+    assert 'href="https://oa-m-hero.41box.com/account"' in bar_old
 
 
 def test_account_service_find_by_phone_and_feishu_auto_register(tmp_path: Path):

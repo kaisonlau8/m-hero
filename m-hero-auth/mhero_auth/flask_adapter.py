@@ -53,7 +53,8 @@ def init_app(app, app_name: str, **overrides) -> Authenticator:
         def _mhero_userbar(resp):
             try:
                 if resp.status_code == 200 and (resp.mimetype or "") == "text/html" and not resp.direct_passthrough:
-                    bar = userbar_html(getattr(g, "mhero_session", None), auth.cfg, auth.effective_mode(), bar_accounts, bar_account)
+                    host_hdr = request.headers.get("X-Forwarded-Host") or request.host or ""
+                    bar = userbar_html(getattr(g, "mhero_session", None), auth.cfg, auth.effective_mode(), bar_accounts, bar_account, host_header=host_hdr)
                     if bar:
                         resp.set_data(inject(resp.get_data(as_text=True), bar))
             except Exception:       # never break a page because of the bar

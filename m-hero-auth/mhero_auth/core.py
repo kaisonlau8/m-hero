@@ -344,7 +344,10 @@ class AuthConfig:
         if cfg.mode not in ("on", "off", "audit"):
             raise ValueError(f"MHERO_AUTH must be on|audit|off, got {cfg.mode!r}")
         if not cfg.account_url:
-            cfg.account_url = (cfg.issuer or "https://sso-m-hero.41box.com") + "/account"
+            if cfg.login_mode == "feishu_otp":
+                cfg.account_url = (cfg.hub_url.rstrip("/") if cfg.hub_url else f"https://{GATEWAY_HOST}") + "/account"
+            else:
+                cfg.account_url = (cfg.issuer or "https://sso-m-hero.41box.com") + "/account"
         if not cfg.cookie_name:
             cfg.cookie_name = "mh_" + app_name.replace("-", "_")
         if cfg.cookie_secure is None:
@@ -999,7 +1002,7 @@ class Authenticator:
                     full_next = pfx + (nxt if nxt.startswith("/") else "/" + nxt)
                 else:
                     full_next = nxt
-                return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login?next={urllib.parse.quote(full_next, safe='')}")
+                return Decision("redirect", 302, location=f"https://{GATEWAY_HOST}{AUTH_PREFIX}/login?next={urllib.parse.quote(full_next, safe='')}")
             full_url = (self.public_base(req) or "").rstrip("/") + nxt
             return Decision(
                 "redirect",
@@ -1181,7 +1184,7 @@ class Authenticator:
             clear.append(clear_sso_cookie(secure=bool(self.cfg.cookie_secure), cookie_name=self.cfg.sso_cookie_name, domain=self.cfg.cookie_domain))
             if self.cfg.app_name != "hub":
                 if self._request_host(req) == GATEWAY_HOST:
-                    return Decision("redirect", 302, location=f"{AUTH_PREFIX}/logout", set_cookies=clear)
+                    return Decision("redirect", 302, location=f"https://{GATEWAY_HOST}{AUTH_PREFIX}/logout", set_cookies=clear)
                 return Decision("redirect", 302, location=f"{self._hub_origin(req)}{AUTH_PREFIX}/logout", set_cookies=clear)
             return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login", set_cookies=clear)
         # end Casdoor SSO session as well, then come back to this app (which will ask for login again)

@@ -175,7 +175,22 @@ def _scope_badge(session) -> tuple[str, str]:
     return "", ""
 
 
-def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: str = "") -> str:
+def _resolve_account_url(cfg, account_url: str = "", host_header: str = "") -> str:
+    if account_url:
+        return account_url
+    if getattr(cfg, "login_mode", "casdoor") == "feishu_otp":
+        from .core import GATEWAY_HOST
+        host = (host_header or "").split(",")[0].strip().split("/")[0].split(":")[0].lower()
+        if host == GATEWAY_HOST:
+            return f"https://{GATEWAY_HOST}/account"
+        hub = str(getattr(cfg, "hub_url", "") or "").strip().rstrip("/")
+        if hub:
+            return hub + "/account"
+        return f"https://{GATEWAY_HOST}/account"
+    return str(getattr(cfg, "account_url", "") or "/account")
+
+
+def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: str = "", *, host_header: str = "") -> str:
     if not session or mode == "off" or getattr(session, "via", "session") != "session":
         return ""
     name = escape(_safe_display_name(session))
@@ -186,7 +201,8 @@ def userbar_html(session, cfg, mode: str, accounts_url: str = "", account_url: s
         if scope_short else ""
     )
     is_admin = session.role == "admin" and bool(getattr(session, "ga", False))   # 「账号管理」只给全局超级管理员
-    items = (f'<a id="mhero-account-link" href="{escape(account_url or cfg.account_url, quote=True)}">'
+    eff_account_url = _resolve_account_url(cfg, account_url, host_header)
+    items = (f'<a id="mhero-account-link" href="{escape(eff_account_url, quote=True)}">'
              f'{_ICON("setting")}账号设置</a>')
     if is_admin and getattr(session, "ga", False) and accounts_url:
         items += (f'<a id="accounts-link" href="{escape(accounts_url, quote=True)}">'
