@@ -198,6 +198,158 @@ class AccountService:
                 "is_new_user": True,
             }
 
+    def _find_by_username(self, username: str) -> dict | None:
+        target = str(username or "").strip().lower()
+        if not target or target in RESERVED:
+            return None
+        roles = self.c.list_roles()
+        members = {n: {u.split("/", 1)[-1] for u in (r.get("users") or [])} for n, r in roles.items()}
+        for u in self.c.list_users():
+            n = str(u.get("name") or "")
+            if n.lower() != target:
+                continue
+            level = (
+                "admin" if n in members.get(self.r_admin, ())
+                else "readonly_admin" if n in members.get(self.r_ro, ())
+                else "supervisor" if n in members.get(self.r_sup, ())
+                else "store" if n in members.get(self.r_store, ())
+                else "user"
+            )
+            return {
+                "name": n,
+                "display": str(u.get("displayName") or n),
+                "email": str(u.get("email") or ""),
+                "phone": str(u.get("phone") or ""),
+                "disabled": bool(u.get("isForbidden")),
+                "deleted": bool(u.get("isDeleted")),
+                "level": level,
+                "need_update_password": bool(u.get("needUpdatePassword")),
+                "apps": [a for a in APP_IDS if n in members.get(self.r_app(a), ())],
+            }
+        return None
+
+    def register_or_load_feishu_oauth_user(
+        self,
+        open_id: str,
+        feishu_name: str = "",
+        *,
+        mobile: str = "",
+        candidate_phone: str = "",
+        policy_file: str = "",
+    ) -> dict:
+        """飞书网页应用 OAuth 登录后承接已有账号或自动注册为「用户（user）」并绑定 feishu_open_id。
+
+        解析优先级：
+        1. `mobile` / 经 HeroClaw 验真返回的 `candidate_phone` -> `find_by_phone` 匹配已有 Casdoor 账号（拦截停用/删除，保留原角色并持久化 `feishu_open_id`）；
+        2. `find_account_by_feishu_open_id(open_id)` 反查已绑定账号并复核 Casdoor 启用状态；
+        3. 全新飞书员工：有 `mobile` 时复用 `register_or_load_feishu_user`；无 `mobile` 时以确定性 `fs_<sha256[:16]>` 自动注册为「用户」，写入 `feishu_open_id` 与无 PII 审计记录。
+        """
+        oid = str(open_id or "").strip()
+        if not oid:
+            raise AccountError("缺少飞书用户标识，请重试登录", 400)
+        p_file = policy_file or _policy.policy_path(overrides_file=self.overrides_path or None)
+        clean_mobile = normalize_cn_mobile(mobile)
+        clean_cand = normalize_cn_mobile(candidate_phone)
+
+        def _eff_apps_for(rec: dict) -> list[str]:
+            if _policy.policy_file_exists(p_file):
+                return list(
+                    _policy.resolve_effective_apps(
+                        rec["name"],
+                        rec["level"],
+                        global_admin=(rec["level"] == "admin"),
+                        global_readonly_admin=(rec["level"] == "readonly_admin"),
+                        token_apps=rec.get("apps") or (),
+                        path=p_file,
+                    )
+                )
+            return list(rec.get("apps") or [])
+
+        def _bind_oid(uname: str) -> None:
+            if p_file:
+                try:
+                    _policy.save_account_binding(p_file, uname, feishu_open_id=oid)
+                except Exception:
+                    pass
+
+        with self._lock:
+            # 1) 优先按手机号 / 经 HeroClaw 验真的候选手机号匹配已有 Casdoor 账号
+            for ph in (clean_mobile, clean_cand):
+                if not ph:
+                    continue
+                existing = self.find_by_phone(ph)
+                if existing is not None:
+                    if existing.get("disabled") or existing.get("deleted"):
+                        raise AccountError("该账号已被停用，请联系管理员", 403)
+                    if not normalize_cn_mobile(existing.get("phone")) and hasattr(self.c, "update_user_contact"):
+                        try:
+                            self.c.update_user_contact(existing["name"], phone=ph, country_code="CN")
+                            existing["phone"] = ph
+                        except Exception:
+                            pass
+                    _bind_oid(existing["name"])
+                    return {**existing, "apps": _eff_apps_for(existing), "is_new_user": False, "feishu_open_id": oid}
+
+            # 2) 按已绑定的 feishu_open_id 反查账号并复核 Casdoor 状态
+            bound_uname = _policy.find_account_by_feishu_open_id(oid, p_file) if p_file else None
+            if bound_uname:
+                bound_rec = self._find_by_username(bound_uname)
+                if bound_rec is not None:
+                    if bound_rec.get("disabled") or bound_rec.get("deleted"):
+                        raise AccountError("该账号已被停用，请联系管理员", 403)
+                    return {**bound_rec, "apps": _eff_apps_for(bound_rec), "is_new_user": False, "feishu_open_id": oid}
+
+            # 3) 全新飞书员工：拿到了 mobile 直接走手机号注册路径并绑定 open_id
+            if clean_mobile:
+                reg = self.register_or_load_feishu_user(clean_mobile, feishu_name, policy_file=p_file)
+                _bind_oid(reg["name"])
+                return {**reg, "feishu_open_id": oid}
+
+            # 无 mobile（暂未开 contact:user.phone:readonly）：使用确定性合规账号名 fs_<sha256[:16]>
+            det_name = f"fs_{hashlib.sha256(oid.encode('utf-8')).hexdigest()[:16]}"
+            existing_det = self._find_by_username(det_name)
+            if existing_det is not None:
+                if existing_det.get("disabled") or existing_det.get("deleted"):
+                    raise AccountError("该账号已被停用，请联系管理员", 403)
+                _bind_oid(existing_det["name"])
+                return {**existing_det, "apps": _eff_apps_for(existing_det), "is_new_user": False, "feishu_open_id": oid}
+
+            raw_dn = str(feishu_name or "").strip()
+            clean_dn = raw_dn if (raw_dn and not normalize_cn_mobile(raw_dn)) else "飞书用户"
+            placeholder_pw = secrets.token_urlsafe(18) + "Aa1"
+            self.c.add_user(
+                det_name,
+                clean_dn,
+                placeholder_pw,
+                need_update_password=False,
+                phone="",
+                country_code="",
+            )
+            if _policy.policy_file_exists(p_file):
+                tpl_apps = list(_policy.get_role_template_apps("user", p_file))
+            else:
+                tpl_apps = list(_policy.DEFAULT_ROLE_TEMPLATES["user"]["apps"])
+            user_apps = sorted({a for a in tpl_apps if a in APP_IDS} | {"hub"})
+            try:
+                self._set_app_roles(det_name, user_apps)
+            except Exception:
+                pass
+            _bind_oid(det_name)
+            self.audit(clean_dn, "feishu_register", clean_dn, "飞书登录首次自动注册为「用户」")
+            return {
+                "name": det_name,
+                "display": clean_dn,
+                "email": "",
+                "phone": "",
+                "disabled": False,
+                "deleted": False,
+                "level": "user",
+                "need_update_password": False,
+                "apps": user_apps,
+                "is_new_user": True,
+                "feishu_open_id": oid,
+            }
+
     def active_admins(self, rows: list[dict] | None = None) -> list[str]:
         return [r["name"] for r in (rows if rows is not None else self.snapshot()) if r["level"] == "admin" and not r["disabled"]]
 

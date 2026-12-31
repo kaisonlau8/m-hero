@@ -241,6 +241,9 @@ def _normalize_policy_doc(raw: Any) -> dict[str, Any]:
             ro_apps = [a for a in _normalize_apps(cfg.get("readonly_apps")) if a != "hub"]
             if ro_apps:
                 entry_out["readonly_apps"] = ro_apps
+            fs_oid = str(cfg.get("feishu_open_id") or "").strip()
+            if fs_oid:
+                entry_out["feishu_open_id"] = fs_oid
             accounts[uname] = entry_out
         doc["accounts"] = accounts
     return doc
@@ -349,8 +352,9 @@ def save_account_binding(
     custom_apps: Iterable[str] | None = None,
     global_role: str | None = None,
     readonly_apps: Iterable[str] | None = None,
+    feishu_open_id: str | None = None,
 ) -> dict[str, Any]:
-    """原子更新单个账号的区域/门店作用域绑定、全局角色镜像、系统模板开关与单系统只读约束。"""
+    """原子更新单个账号的区域/门店作用域绑定、全局角色镜像、系统模板开关、单系统只读约束与飞书 open_id 绑定。"""
     uname = str(username or "").strip().lower()
     if not uname:
         raise ValueError("用户名不能为空")
@@ -389,10 +393,34 @@ def save_account_binding(
                 cur["readonly_apps"] = clean_ro
             else:
                 cur.pop("readonly_apps", None)
+        if feishu_open_id is not None:
+            clean_oid = str(feishu_open_id or "").strip()
+            if clean_oid:
+                cur["feishu_open_id"] = clean_oid
+            else:
+                cur.pop("feishu_open_id", None)
         doc["accounts"][uname] = cur
 
     updated = _atomic_update_policy(path, _mutate)
     return dict(updated["accounts"][uname])
+
+
+def find_account_by_feishu_open_id(open_id: str, path: str | None = None) -> str | None:
+    """按已绑定的飞书 open_id 反查账号名；未命中或策略文件不可读时返回 None。"""
+    oid = str(open_id or "").strip()
+    if not oid:
+        return None
+    p = policy_path() if path is None else str(path or "").strip()
+    if not policy_file_exists(p):
+        return None
+    try:
+        doc = load_policy(p)
+    except PolicyUnavailable:
+        return None
+    for uname, rec in (doc.get("accounts") or {}).items():
+        if isinstance(rec, dict) and str(rec.get("feishu_open_id") or "").strip() == oid:
+            return str(uname)
+    return None
 
 
 _READONLY_SENSITIVE_APPS: frozenset[str] = frozenset({"district", "heroclaw", "groups"})
@@ -555,6 +583,9 @@ def get_account_binding(username: str, path: str | None = None) -> dict[str, Any
     ro_apps = [a for a in _normalize_apps(rec.get("readonly_apps")) if a != "hub"]
     if ro_apps:
         out["readonly_apps"] = ro_apps
+    fs_oid = str(rec.get("feishu_open_id") or "").strip()
+    if fs_oid:
+        out["feishu_open_id"] = fs_oid
     return out
 
 

@@ -337,3 +337,60 @@ def test_account_service_find_by_phone_and_feishu_auto_register(tmp_path: Path):
     assert "feishu_register" in audit_txt
     assert "王新人" in audit_txt
     assert "13900139999" not in audit_txt
+
+
+def test_feishu_oauth_open_id_binding_and_auto_register(tmp_path: Path):
+    import hashlib
+    from mhero_auth.accounts import NAME_RE
+    from mhero_auth.policy import find_account_by_feishu_open_id, get_account_binding
+
+    fake = _FakeCasdoor()
+    fake.add_user("13800138001", "刘超管", "OldPass123", need_update_password=False, phone="")
+    fake.set_membership("mhero-admin", "13800138001", True)
+    fake.add_user("13800138003", "已停用员工", "OldPass123", need_update_password=False, phone="13800138003")
+    fake.set_forbidden("13800138003", True)
+
+    pol_file = tmp_path / "permissions-policy.json"
+    save_role_template(str(pol_file), "user", ["contacts", "report", "nss", "accident", "vip", "cleaner"])
+    audit_file = tmp_path / "audit.log"
+    svc = AccountService(fake, audit_path=str(audit_file), overrides_path="")
+
+    # 1) 无 mobile 但通过 HeroClaw 验真得到 candidate_phone -> 匹配已有超管账号，持久化 feishu_open_id
+    r1 = svc.register_or_load_feishu_oauth_user(
+        "ou_admin_001",
+        "刘超管",
+        mobile="",
+        candidate_phone="13800138001",
+        policy_file=str(pol_file),
+    )
+    assert r1["is_new_user"] is False and r1["name"] == "13800138001" and r1["level"] == "admin"
+    assert find_account_by_feishu_open_id("ou_admin_001", str(pol_file)) == "13800138001"
+    assert get_account_binding("13800138001", str(pol_file))["feishu_open_id"] == "ou_admin_001"
+
+    # 2) 下次仅凭 open_id（无 mobile / 无 candidate_phone）即可秒级命中同一超管账号
+    r2 = svc.register_or_load_feishu_oauth_user("ou_admin_001", "刘超管", policy_file=str(pol_file))
+    assert r2["is_new_user"] is False and r2["name"] == "13800138001" and r2["level"] == "admin"
+
+    # 3) 停用账号无论是按手机号还是按 open_id 命中均必须拦截 403
+    with pytest.raises(AccountError) as e_dis:
+        svc.register_or_load_feishu_oauth_user("ou_dis_003", "已停用员工", candidate_phone="13800138003", policy_file=str(pol_file))
+    assert e_dis.value.status == 403
+
+    # 4) 无 mobile 全新飞书员工 -> 确定性合规用户名 fs_<sha256[:16]> 自动注册为「用户」，审计零 PII/零 open_id
+    r_new = svc.register_or_load_feishu_oauth_user("ou_fresh_999", "陈新同学", policy_file=str(pol_file))
+    exp_uname = f"fs_{hashlib.sha256(b'ou_fresh_999').hexdigest()[:16]}"
+    assert r_new["is_new_user"] is True
+    assert r_new["name"] == exp_uname and NAME_RE.fullmatch(exp_uname)
+    assert r_new["display"] == "陈新同学" and r_new["level"] == "user"
+    assert find_account_by_feishu_open_id("ou_fresh_999", str(pol_file)) == exp_uname
+    assert "report" in r_new["apps"] and "district" not in r_new["apps"]
+    audit_txt = audit_file.read_text(encoding="utf-8")
+    assert "陈新同学" in audit_txt and "ou_fresh_999" not in audit_txt
+
+    # 再次登录同一 open_id 幂等复用，不重复建号；停用后被拦 403
+    r_again = svc.register_or_load_feishu_oauth_user("ou_fresh_999", "陈新同学", policy_file=str(pol_file))
+    assert r_again["is_new_user"] is False and r_again["name"] == exp_uname
+    fake.set_forbidden(exp_uname, True)
+    with pytest.raises(AccountError) as e_dis2:
+        svc.register_or_load_feishu_oauth_user("ou_fresh_999", "陈新同学", policy_file=str(pol_file))
+    assert e_dis2.value.status == 403

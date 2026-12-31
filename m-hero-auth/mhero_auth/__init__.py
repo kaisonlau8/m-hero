@@ -34,6 +34,7 @@ from .policy import (  # noqa: F401
     TEMPLATE_APP_IDS,
     PolicyUnavailable,
     delete_account_binding,
+    find_account_by_feishu_open_id,
     get_account_binding,
     get_role_template_apps,
     grant_readonly_apps,
