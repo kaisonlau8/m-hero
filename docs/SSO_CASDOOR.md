@@ -1,8 +1,15 @@
 # m-hero 统一登录（Casdoor SSO）设计 / 上线方案
 
-## 0. 实施状态（2026-10-09 更新）
-- **Phase 0 已完成**：Casdoor v4.18.0 已在 dfms 上运行（supervisor 程序 `casdoor`，只监听 127.0.0.1:8000，SQLite 在 `~/m-hero-run/data/casdoor/`，每日备份程序 `casdoor-backup`），公网 `https://sso-m-hero.41box.com`（新隧道 `m-hero-sso`，程序 `tunnel-m-hero-sso`，一条代理 CNAME）。内置管理员默认口令已改为随机口令，存于 `~/m-hero-run/casdoor-admin.secret`（600）。**尚未创建任何用户账号，没有任何现有应用启用登录。**
-- **Phase 1 已在开发环境完成**（未部署）：两角色模型、30 天会话、静默 SSO、各应用 audit 模式补丁与测试、看门狗 token、reportdb 仅 OIDC。部署脚本 `m-hero-auth/deploy/phase1_apply.sh`（逐个应用、先 audit）。
+## 0. 实施状态与现行生产架构演进（2026-12 更新）
+
+> **现行生产架构说明（权威参考请见 [../m-hero-auth/README.md](../m-hero-auth/README.md)）**：
+> - **统一三合一登录（`MHERO_AUTH_LOGIN_MODE=feishu_otp`）**：全平台已由早期的跳转 Casdoor OIDC 演进为统一网关 `https://<your-hostname>/_auth/*` 三合一登录——默认推荐**飞书验证码登录**（经 HeroClaw 私聊下发 6 位 OTP，首次登录自动注册为「用户」），底部提供**通过飞书一键登录（网页 OAuth 2.0，飞书端内静默免登）**与**账号密码登录**（连续输错 5 次锁定 15 分钟）；新用户与重置密码用户经全站 `npw=True` 强制引导至 `/_auth/set-password` 完成设密。
+> - **共享会话与实时五级权限**：全平台统一签发共享 `mh_sso` Cookie（兼顾旧子域一次性 ticket 换签），角色由早期两级升级为五级（`admin` / `readonly_admin` / `supervisor` / `store` / `user`），在黄页 `/admin/accounts` 通过 `permissions-policy.json` 实时生效角色模板、督导区域与门店绑定；个人中心 `/account` 支持**飞书 OTP 免原密码改密**与**飞书 OTP 绑定/更换手机号（登录账号）全链路迁移**。
+> - **Casdoor 底座定位**：Casdoor v4.18.0（仅监听 `127.0.0.1:8000`）继续作为后台账号与密码哈希权威存储引擎，并通过 `CasdoorAdmin` API 由黄页服务端统一操作。下文 §1~§12 保留为早期 Phase 0/Phase 1 上线历史记录（旧公网域名已脱敏为占位符）。
+
+### 历史记录（2026-10-09）
+- **Phase 0 已完成**：Casdoor v4.18.0 已在 dfms 上运行（supervisor 程序 `casdoor`，只监听 127.0.0.1:8000，SQLite 在 `~/m-hero-run/data/casdoor/`，每日备份程序 `casdoor-backup`），公网 `https://<your-sso-hostname>`（新隧道 `m-hero-sso`，程序 `tunnel-m-hero-sso`，一条代理 CNAME）。内置管理员默认口令已改为随机口令，存于 `~/m-hero-run/casdoor-admin.secret`（600）。
+- **Phase 1 已在开发环境完成**：角色模型、30 天会话、静默 SSO、各应用 audit 模式补丁与测试、看门狗 token、reportdb 认证接入。
 - 代码在 `m-hero-auth/`；开发 Casdoor 跑在开发机 :18000（临时 SQLite，口令在 `/workspace/casdoor-dev/secrets.json`，600）。
 
 > 下文 §4 为最新的两角色模型；§1~3、§6~9 中保留了早期设计，凡出现 supervisor/admin 即为现行角色（原 viewer→supervisor、operator→admin）。
@@ -24,13 +31,13 @@
 
 | 应用 | 端口 / 域名 | 框架 | 必须保持公开 | 需要保护（建议角色） |
 |---|---|---|---|---|
-| hub 黄页 | 9004 / oa-m-hero.41box.com | Flask (`app.py`) | 无（建议新增 `/healthz` 供探活） | `/`、`/api/status`（supervisor） |
-| VIP 保养提醒 | 9002 / m-hero-vip-alert.41box.com | Flask (`scripts/web_console.py`, 1371 行) | **`/feishu/card`（GET+POST，飞书卡片回调，飞书服务器调用，自带验签/解密）**；watchdog 探活 `GET /api/vip/status`（本机 127.0.0.1:9002，由 `health_watchdog.py` 调用，见 §4） | GET 页面：`/`、`/contacts`、`/api/status`、`/api/vip/status`、`/api/recorder/list`（supervisor）；写：`/contacts/*` POST、`/api/vip/sync|pipeline|crawl|scheduler/*`（admin）；`/api/browser/launch|disconnect`、`/api/recorder/*`（admin，因会操作 DMS 浏览器） |
-| 区域报表 district | 9003 / m-hero-district-form.41box.com | Flask (`scripts/web_console.py`) | **无公开路径（最终决定：飞书卡片里的下载链接 `GET /api/report/latest` 也必须先登录）**。未登录访问会 302 到 `/_auth/login?next=%2Fapi%2Freport%2Flatest`，登录后回到该地址直接下载（开发环境用真实 Casdoor + 浏览器验证：督导登录后下载到 `区域各指标情况一览1010.xlsx`，5 张汇总表）。 | 全部：GET `/`、`/contacts`、`/api/status`、`/api/template*`、`/api/report/latest`（督导可看）；POST `/api/settings`、`/api/template`、`/api/pipeline/run`、`/contacts/national/*`（管理员） |
+| hub 黄页 | 9004 / `<your-hub-hostname>` | Flask (`app.py`) | 无（建议新增 `/healthz` 供探活） | `/`、`/api/status`（supervisor） |
+| VIP 保养提醒 | 9002 / `<your-vip-hostname>` | Flask (`scripts/web_console.py`, 1371 行) | **`/feishu/card`（GET+POST，飞书卡片回调，飞书服务器调用，自带验签/解密）**；watchdog 探活 `GET /api/vip/status`（本机 127.0.0.1:9002，由 `health_watchdog.py` 调用，见 §4） | GET 页面：`/`、`/contacts`、`/api/status`、`/api/vip/status`、`/api/recorder/list`（supervisor）；写：`/contacts/*` POST、`/api/vip/sync|pipeline|crawl|scheduler/*`（admin）；`/api/browser/launch|disconnect`、`/api/recorder/*`（admin，因会操作 DMS 浏览器） |
+| 区域报表 district | 9003 / `<your-district-hostname>` | Flask (`scripts/web_console.py`) | **无公开路径（最终决定：飞书卡片里的下载链接 `GET /api/report/latest` 也必须先登录）**。未登录访问会 302 到 `/_auth/login?next=%2Fapi%2Freport%2Flatest`，登录后回到该地址直接下载（开发环境用真实 Casdoor + 浏览器验证：督导登录后下载到 `区域各指标情况一览1010.xlsx`，5 张汇总表）。 | 全部：GET `/`、`/contacts`、`/api/status`、`/api/template*`、`/api/report/latest`（督导可看）；POST `/api/settings`、`/api/template`、`/api/pipeline/run`、`/contacts/national/*`（管理员） |
 | 区域报表旧 FastAPI | 8000（本机未用） | FastAPI (`app/main.py`) | 无 | 全部 admin（`/api/generate`）；默认未启动 |
 | reportdb 自建库报表 | 9013（开发，未部署） | FastAPI (`reportdb/webapp.py`) | `/healthz`（如有） | 汇总表/明细页/JSON/xlsx 导出：supervisor；明细里的车架号/姓名脱敏逻辑沿用，完整信息需 admin 以上（见 §5.4） |
-| 超时机器人 cleaner | 5001 / store-timeout-cleaner.41box.com | Flask (`app.py`) | 无 | GET：`/`、`/timeout`、`/parse`、`/api/export*`、`/api/timeout/meta|chart|export`（supervisor）；POST：`/api/timeout/import`、`/api/timeout/import-scan`（admin） |
-| NSS 问卷提醒 | 9005 / m-hero-nss-questionnaire.41box.com | Flask (`app.py`) | **无！** 读代码确认：9005 只有管理控制台（`/`、`/api/status|due|upload|sync|settings|run|scheduler/*|logs`），**没有门店打开的问卷页**——"questionnaire"只是产品名，问卷本身在别的系统，飞书私聊里没有指向本控制台的链接（代码里没硬编码链接）。所以 §Phase 2 的风险比预想小 | GET：`/`、`/api/status|due|logs`（supervisor）；POST：`/api/upload|sync|settings|run|scheduler/*`（admin） |
+| 企业微信管理 cleaner | 5001 / `<your-cleaner-hostname>` | Flask (`app.py`) | 无 | GET：`/`、`/timeout`、`/parse`、`/api/export*`、`/api/timeout/meta|chart|export`（supervisor）；POST：`/api/timeout/import`、`/api/timeout/import-scan`（admin） |
+| NSS 问卷提醒 | 9005 / `<your-nss-hostname>` | Flask (`app.py`) | **无！** 读代码确认：9005 只有管理控制台（`/`、`/api/status|due|upload|sync|settings|run|scheduler/*|logs`），**没有门店打开的问卷页**——"questionnaire"只是产品名，问卷本身在别的系统，飞书私聊里没有指向本控制台的链接（代码里没硬编码链接）。所以 §Phase 2 的风险比预想小 | GET：`/`、`/api/status|due|logs`（supervisor）；POST：`/api/upload|sync|settings|run|scheduler/*`（admin） |
 | 事故车 accident | 9000（**停用**） | Flask (`scripts/web_console.py`, 1451 行) | 无（`/`、`/rules`、`/trigger`、`/data`、`/reports`、`/contacts`、`/mode` 等页面和 `/api/run-*`、`/api/crawl`、`/api/browser/*`） | 同 VIP 规则；保持不启动，等启用时再接入 |
 
 另有不是 Web 的后台任务（cron 程序、调度器、爬虫）走进程内，不经 HTTP，**不受登录影响**。
@@ -40,14 +47,14 @@
 ```
 浏览器 ──https──▶ Cloudflare ──▶ cloudflared ──▶ 各控制台 (127.0.0.1:900x)
                                                    │ mhero_auth 中间件（Flask before_request / ASGI）
-未登录 ─302─▶ /_auth/login ─302─▶ https://sso-m-hero.41box.com (Casdoor)  ──输入账号密码/飞书──▶
+未登录 ─302─▶ /_auth/login ─302─▶ https://<your-sso-hostname> (Casdoor)  ──输入账号密码/飞书──▶
         ◀── /_auth/callback?code&state ◀──
 应用后端用 client_secret 换 token → 用 Casdoor JWKS 验 ID Token(RS256) 的签名/iss/aud/exp/nbf/nonce
 → 从 token 的 roles 算出本应用角色 → 写入 HMAC 签名、HttpOnly、SameSite=Lax、Secure 的会话 Cookie
 ```
 
 - **协议**：OIDC 授权码流程（Casdoor 标准端点，已用真实 Casdoor 验证）。ID Token 校验用 `cryptography` 做 RS256 验签（JWKS 缓存 1 小时，遇到未知 kid 会强制刷新一次）。
-- **会话 Cookie 范围（评估结论）**：**每个应用独立的 host-only Cookie**（推荐，已实现为默认）。SSO 体验靠 Casdoor 自己的登录会话：第一次登录后，访问另一个应用只会闪一下重定向，不用再输密码。不选共享父域 `.41box.com` Cookie 的原因：41box.com 下还有别的子域（leadshunter、dfm-skyeye 等无关服务），父域 Cookie 会被它们收到；一个应用被攻破就能冒用所有应用的会话。若以后真要共享，可用 `MHERO_AUTH_COOKIE_DOMAIN=.41box.com`（已支持，Cookie 里带 app 字段并按 Cookie 名绑定，但仍不推荐）。
+- **会话 Cookie 范围（评估结论）**：**每个应用独立的 host-only Cookie**（推荐，已实现为默认）。SSO 体验靠 Casdoor 自己的登录会话：第一次登录后，访问另一个应用只会闪一下重定向，不用再输密码。不选共享父域 `.<your-root-domain>` Cookie 的原因：同根域下还有别的无关子域服务，父域 Cookie 会被它们收到；一个应用被攻破就能冒用所有应用的会话。若以后真要共享，可用 `MHERO_AUTH_COOKIE_DOMAIN=.<your-root-domain>`（已支持，Cookie 里带 app 字段并按 Cookie 名绑定，但仍不推荐）。
 - **会话**：默认 **30 天**（`MHERO_AUTH_SESSION_HOURS=720`），不超过 ID Token 剩余有效期（Casdoor 应用的 token / refresh / cookie 有效期均设为 720 小时）；无服务端存储，重启应用不掉登录（只要 `SESSION_SECRET` 不变）。**重新校验**：页面请求每 12 小时（`MHERO_AUTH_REVALIDATE_HOURS`）静默回 Casdoor 走一次授权（用户无感），从而让角色变更、禁用账号在 ≤12 小时内生效；Casdoor 会话失效/账号被禁用时会弹登录页。API/XHR 请求不被中断，到 30 天硬过期才 401。
 - **CSRF**：Cookie `SameSite=Lax` + 对写请求校验 `Origin`/`Sec-Fetch-Site` 必须同源。
 - **open-redirect**：`next` 只接受站内路径。
@@ -107,7 +114,7 @@ if os.getenv("MHERO_AUTH", "off") != "off":                      # 默认不变
 3. 加 supervisor program（`deploy/casdoor.supervisor.conf.example`），`supervisorctl reread && update`。确认 `ss -ltn` 8000 不对公网开放（安全组/ufw）。
 4. 本机 `curl 127.0.0.1:8000/.well-known/openid-configuration` 验证；用内置 `admin`/`123` 登录**立刻改密码**。
 5. 加备份 cron（`casdoor-backup.sh`），验证能还原。
-6. Cloudflare 隧道（**现在不建**）：新建隧道 `sso-m-hero`，配置 `ingress: - hostname: sso-m-hero.41box.com  service: http://127.0.0.1:8000`，再加兜底 `http_status:404`；DNS CNAME 到该隧道；supervisor 增加 `tunnel-sso-m-hero` program，写法与现有 5 个隧道相同（`--edge-ip-version 4 --config ~/.cloudflared/config-sso-m-hero.yml`）。凭据文件放 `~/.cloudflared`，不进仓库。
+6. Cloudflare 隧道（**现在不建**）：新建隧道 `sso-m-hero`，配置 `ingress: - hostname: <your-sso-hostname>  service: http://127.0.0.1:8000`，再加兜底 `http_status:404`；DNS CNAME 到该隧道；supervisor 增加 `tunnel-sso-m-hero` program，写法与现有 5 个隧道相同（`--edge-ip-version 4 --config ~/.cloudflared/config-sso-m-hero.yml`）。凭据文件放 `~/.cloudflared`，不进仓库。
 7. 在 Casdoor 里按 §4 建角色并给第一批用户授权；给自己建 `mhero-admin`，并**另外保留一个内置 admin 应急账号**（不依赖 mhero 组织）。
 
 **Phase 1 — 逐个应用接入（每个应用都先 audit 再 on，随时可退）**
@@ -122,7 +129,7 @@ if os.getenv("MHERO_AUTH", "off") != "off":                      # 默认不变
 **Phase 3（暂不做）**：飞书登录已决定暂不上；admin_paths 细化。
 
 ## 7. 飞书登录（已决定：暂不上，以下仅备查）
-Casdoor 自带 **Lark** OAuth 提供商（类型 Lark，Client ID = 飞书应用 App ID，Secret = App Secret；用户名取 UserId > UnionId > OpenId；还有 Lark 同步器可把飞书通讯录同步成 Casdoor 用户）。需要：飞书开放平台建（或复用）一个企业自建应用，**安全设置 → 重定向 URL** 里添加 `https://sso-m-hero.41box.com/callback`（注意是 Casdoor 的回调，不是各控制台的），开启网页应用/获取用户信息权限；Casdoor 里添加该提供商并挂到 `mhero-sso` 应用的登录方式上。**飞书登录只解决"你是谁"，仍需在 Casdoor 里给该用户授角色**，否则登录后 403。注意：目前我电脑上 lark-cli 的新应用尚未配置完，可以用新应用，也可复用现有的。（本次没有在开发环境测飞书登录。）
+Casdoor 自带 **Lark** OAuth 提供商（类型 Lark，Client ID = 飞书应用 App ID，Secret = App Secret；用户名取 UserId > UnionId > OpenId；还有 Lark 同步器可把飞书通讯录同步成 Casdoor 用户）。需要：飞书开放平台建（或复用）一个企业自建应用，**安全设置 → 重定向 URL** 里添加 `https://<your-sso-hostname>/callback`（注意是 Casdoor 的回调，不是各控制台的），开启网页应用/获取用户信息权限；Casdoor 里添加该提供商并挂到 `mhero-sso` 应用的登录方式上。**飞书登录只解决"你是谁"，仍需在 Casdoor 里给该用户授角色**，否则登录后 403。注意：目前我电脑上 lark-cli 的新应用尚未配置完，可以用新应用，也可复用现有的。（本次没有在开发环境测飞书登录。）
 
 ## 8. 风险与对策
 | 风险 | 对策 |
@@ -140,9 +147,9 @@ Casdoor 自带 **Lark** OAuth 提供商（类型 Lark，Client ID = 飞书应用
 | 未实测项 | `internal_issuer`（用 127.0.0.1 回源取 token/JWKS 而 `origin` 是公网域名）：代码已支持，但开发环境同主机，上线 Phase 0 需验证 |
 
 ## 9. 已定决策（2026-10-09）与待办
-已定：SSO 域名 `sso-m-hero.41box.com`；角色仅 督导/管理员（都能看全部数据，管理员另有审批/管理权）；暂不用飞书登录；会话 30 天；看门狗用 `X-MHero-Token`；所有系统统一走 Casdoor（静默 SSO），不保留页面级本地登录（reportdb 本地登录代码保留但生产关闭）；仅 `/feishu/card` 保持公开。
+已定：SSO 域名 `<your-sso-hostname>`；角色仅 督导/管理员（都能看全部数据，管理员另有审批/管理权）；暂不用飞书登录；会话 30 天；看门狗用 `X-MHero-Token`；所有系统统一走 Casdoor（静默 SSO），不保留页面级本地登录（reportdb 本地登录代码保留但生产关闭）；仅 `/feishu/card` 保持公开。
 待办：
-1. 管理员口令：当前为随机口令，在 dfms `~/m-hero-run/casdoor-admin.secret`（600）。请用户登录 `https://sso-m-hero.41box.com`（内置组织 built-in，用户名 `admin`）后自行改成自己的口令；忘记时在 dfms 上用该文件里的口令登录，或用 Casdoor API `set-password` 重置。
+1. 管理员口令：当前为随机口令，在 dfms `~/m-hero-run/casdoor-admin.secret`（600）。请用户登录 `https://<your-sso-hostname>`（内置组织 built-in，用户名 `admin`）后自行改成自己的口令；忘记时在 dfms 上用该文件里的口令登录，或用 Casdoor API `set-password` 重置。
 2. 创建账号（由用户通过安全表单提交，不经聊天明文）：管理员账号及督导账号，并分别授予 `mhero-admin` / `mhero-supervisor` 角色（密码规则：至少 8 位且含大小写字母与数字——Casdoor 不原生支持"至少 10 位"，可在密码策略里选更严的组合）。
 3. 账号就绪后，依次执行 `deploy/phase1_apply.sh`：`prep` → 各应用 `app <name> audit` → 观察 → `mode <name> on`；reportdb 最后切到 OIDC（`deploy/reportdb-oidc.env.example` + 补丁），并保证至少一个管理员 Casdoor 账号已能登录，再关闭本地登录。
 
@@ -152,13 +159,13 @@ Casdoor 自带 **Lark** OAuth 提供商（类型 Lark，Client ID = 飞书应用
 - **旧引擎文件归档**：`deploy/move_legacy_reports.sh`（默认只预览，`--apply` 才执行；只移动到 `output/_legacy/`，从不删除；已用临时目录验证）。dfms 上的 `区域各指标情况一览1009.xlsx`（11 张表，含明细）与 `_公式版`、`_2026Q3_新模板` 等会被移走。
 
 ## 上线状态（2026-10-09 19:xx HKT）
-- Casdoor：`https://sso-m-hero.41box.com`（组织 mhero，应用 mhero-sso，30 天会话）。共享超管账号 `mhero/admin`（显示名 管理员，角色 mhero-admin，督导暂共用）。
+- Casdoor：`https://<your-sso-hostname>`（组织 mhero，应用 mhero-sso，30 天会话）。共享超管账号 `mhero/admin`（显示名 管理员，角色 mhero-admin，督导暂共用）。
 - hub：`on`（需登录）；reportdb：OIDC-only（本地登录入口已关闭，需 mhero-admin/mhero-supervisor 角色）；cleaner / district / NSS / VIP：`audit`（只记录 `AUDIT would …`，不拦截），待 10-10 的 08:30/09:00 任务观察后切 `on`。
 - 部署细节：dfms 无 uv，`phase1_apply.sh prep` 用系统 `pip3 --python <venv>` 装 cryptography，并用 `.pth` 指向 `~/m-hero-prod/m-hero-auth`。reportdb 的 OIDC 请求须带 User-Agent（Cloudflare 会 403 Python 默认 UA），已并入 `reportdb-oidc-require-role.patch`。
 - 回滚：任一应用 `phase1_apply.sh mode <app> off`（即时）或 `touch ~/m-hero-run/auth-off.flag`（全局，hub/cleaner/district/NSS/VIP）；reportdb 将 `reportdb.env` 的 `REPORTDB_AUTH_BACKEND` 改回 `local`（备份 `reportdb.env.bak-pre-sso`）后重启 reportdb-web；代码补丁均有 `*.pre-sso` 备份文件。
 
 ## 账号设置 / 修改密码入口（开发完成，尚未部署到 dfms）
-- **Casdoor 个人中心 URL**：Casdoor v4.18 为 `<issuer>/account`（生产 `https://sso-m-hero.41box.com/account`）。已在本地 Casdoor 验证：登录后打开该页是 “My Account”，Password 行有 **Modify password…** 按钮，点击弹出 3 个密码输入框（旧密码/新密码/确认）。截图：`/workspace/hub-account-link.png`（hub 右上角用户栏）、`/workspace/casdoor-account-page.png`（个人中心修改密码弹窗）。
+- **Casdoor 个人中心 URL**：Casdoor v4.18 为 `<issuer>/account`（生产 `https://<your-sso-hostname>/account`）。已在本地 Casdoor 验证：登录后打开该页是 “My Account”，Password 行有 **Modify password…** 按钮，点击弹出 3 个密码输入框（旧密码/新密码/确认）。截图：`/workspace/hub-account-link.png`（hub 右上角用户栏）、`/workspace/casdoor-account-page.png`（个人中心修改密码弹窗）。
 - **hub**：`mhero_auth` 新增 `userbar.py`，`flask_adapter.init_app(..., userbar=True)`（或 `MHERO_AUTH_USERBAR=1`）会在 HTML 页面右上角注入「姓名｜角色｜账号设置｜退出登录」。认证关闭（off / break-glass）、未登录、服务令牌/回环调用时不显示。链接目标可配置：`MHERO_AUTH_ACCOUNT_URL`（或 `MHERO_AUTH_<APP>_ACCOUNT_URL` / `SSO_ACCOUNT_URL`），默认 `<MHERO_AUTH_ISSUER>/account`。「退出登录」= `/_auth/logout`（同时退出 Casdoor）。补丁 `patches/hub-userbar.patch`（一行：`userbar=True`），已加入 `phase1_apply.sh` 的 hub 补丁列表。
 - **reportdb**：OIDC 用户的用户菜单用「账号设置」（`#sso-account-link`）替换本地「修改密码」；新增模板变量 `account_url`，来源 `REPORTDB_SSO_ACCOUNT_URL`（或 `SSO_ACCOUNT_URL`，默认 `REPORTDB_OIDC_ISSUER + /account`）。本地后端不显示。补丁 `patches/reportdb-sso-account-link.patch`（webapp.py + base.html），测试在 `tests/test_reportdb_auth.py`。
 - **其它控制台（cleaner / VIP / district / NSS）**：不需要改页面。部署时给对应应用的 `init_app(..., userbar=True)` 加一个参数（或 auth.env 里设 `MHERO_AUTH_USERBAR=1`，对全部 Flask 应用生效）即可注入同样的用户栏；仅对 `text/html` 的 200 响应生效，不影响 JSON/下载。非 Flask 应用可直接调用 `mhero_auth.userbar.userbar_html(session, cfg, mode)` 放进模板。

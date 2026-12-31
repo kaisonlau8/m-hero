@@ -1,6 +1,6 @@
 # DMS 数据同步控制台 · 浏览器会话与强刷保护
 
-**DMS 数据同步控制台（`mhero_district_form` `:9003`）** 作为统一 DMS 数据中台，唯一托管 Playwright Chromium + CDP 会话、保活强刷、自动补登录与全部 DMS 数据采集任务；事故车提醒、VIP 保养提醒、区域报表、NSS 问卷提醒、门店与用户分群均从该中台取数，不再各自连接 DMS 浏览器。
+**DMS 数据同步控制台（`mhero_district_form :9003`）** 作为统一 DMS 数据中台，唯一托管 Playwright Chromium + CDP 会话、保活强刷、自动补登录与全部 DMS 数据采集任务；事故车提醒（`:9000`）、VIP 保养提醒（`:9002`）、区域报表（`:9013`）、NSS 问卷提醒（`:9005`）、门店与用户分群（`:9016`）均从该中台取数，不再各自连接 DMS 浏览器。
 
 ## 环境变量
 
@@ -9,7 +9,7 @@ export DFMC_DMS_SESSION_HOME=/Users/i/dms-shared-session
 export DFMC_DMS_BROWSER_EXECUTABLE="…/ms-playwright/chromium-…/Google Chrome for Testing"
 ```
 
-未设置 `DFMC_DMS_SESSION_HOME` 时，各插件回落到自己目录下的独立 `.browser-profile`（不推荐在生产混用）。
+未设置 `DFMC_DMS_SESSION_HOME` 时，脚本回落到独立 `.browser-profile`（不推荐在生产混用）。
 
 ## 目录布局
 
@@ -48,9 +48,10 @@ $DFMC_DMS_SESSION_HOME/
 
 | id | 名称 | 计划时间 | 所属项目 / owner | 典型任务 |
 |----|------|----------|-------------------|----------|
-| `district-form` | 区域报表与保养提醒同步 | **08:30** | `mhero_district_form`, `dms_data_hub` | 同步 7 份源表并发布保养提醒、备件与服务明细 + 门店区域归属 |
-| `accident-morning` | 事故维修工单上午同步 | **09:50** | `dms_data_hub` | 同步近 30 天事故维修工单至中台（供 10:00 事故车提醒使用） |
-| `accident-evening` | 事故维修工单下午同步 | **16:50** | `dms_data_hub` | 同步近 30 天事故维修工单至中台（供 17:00 事故车日报使用） |
+| `district-form` | 区域报表与保养提醒同步 | **每日 08:30** | `mhero_district_form`, `dms_data_hub` | 同步 7 份源表并发布保养提醒、备件与服务明细 + 门店区域归属 |
+| `accident-morning` | 事故维修工单上午同步 | **每日 09:50** | `dms_data_hub` | 同步近 30 天事故维修工单至中台（供 10:00 事故车提醒使用） |
+| `accident-evening` | 事故维修工单下午同步 | **每日 16:50** | `dms_data_hub` | 同步近 30 天事故维修工单至中台（供 17:00 事故车日报使用） |
+| `customer-vehicles` | 车主 / 车辆与客户车辆关系同步 | **每周定时** | `dms_data_hub` | 同步 DMS 车主档案、车辆档案与客户车辆关系（`crawl_customer_vehicles.py`），供「门店与用户分群（`:9016`）」与「NSS 问卷提醒（`:9005`）」消费 |
 
 ### 保护窗口参数
 
@@ -91,11 +92,11 @@ $DFMC_DMS_SESSION_HOME/
 4. 爬虫 Playwright 断开后立刻 `hard_refresh_dms`：在当前标签打开 `https://m-dms.dfmc.com.cn/`（整页跳转，等同地址栏重输；不是 `#/dashboard` 哈希路由）
 5. 若 `active.pid` 已死，keepalive 会清理陈旧登记
 
-手动爬取（不在时刻表窗口内）同样会登记：从拿锁到放锁全程禁刷，只是没有「提前 3 分钟」窗口。
+手动或周度任务同样会登记：从拿锁到放锁全程禁刷，防止被保活强刷中断。
 
 ### 示例 `crawl_schedule.json`
 
-文件路径：`$DFMC_DMS_SESSION_HOME/.runtime/crawl_schedule.json`  
+文件路径：`$DFMC_DMS_SESSION_HOME/.runtime/crawl_schedule.json`
 若不存在，代码会按默认值创建。
 
 ```json
@@ -131,48 +132,43 @@ $DFMC_DMS_SESSION_HOME/
 ### 如何改时刻表
 
 1. 编辑 `$DFMC_DMS_SESSION_HOME/.runtime/crawl_schedule.json`（立即生效，keepalive 下一轮检查即读）
-2. **同时**改各项目真正的定时触发（launchd / 控制台 scheduler），否则会出现「禁刷了但任务没跑」或「任务跑了但没进窗口」
+2. **同时**改对应守护进程 / 控制台 scheduler 的定时触发，否则会出现「禁刷了但任务没跑」或「任务跑了但没进窗口」
 3. 若改了 `owners` / `id`，确认爬虫传入的 `schedule_id` 或 `CRAWLER_OWNER` 仍能对上
 
 ---
 
 ## 强刷（keepalive）判定顺序
 
-进程：`keepalive_browser.py`（通常由事故车或 VIP 控制台拉起），默认每 **300s** 短连一次 CDP，在当前标签强制打开 `https://m-dms.dfmc.com.cn/`（整页跳转 + SSO，等同地址栏重输；不用 `#/dashboard` 哈希路由），然后立刻断开。睡眠期间不占 Playwright 连接，避免和定时爬虫抢 CDP。爬虫切页用 `goto_dms_route`：先 origin 整页跳，再用 `location.hash` 进业务路由，只等 `section.mixButton`；没有工具栏则把 hash 写入地址栏后 `reload` 再等一次。每次导出结束后再做一次同样的 origin 强刷。
+进程：`keepalive_browser.py`（由 DMS 数据同步控制台托管运行），默认每 **300s** 短连一次 CDP，在当前标签强制打开 `https://m-dms.dfmc.com.cn/`（整页跳转 + SSO，等同地址栏重输；不用 `#/dashboard` 哈希路由），然后立刻断开。睡眠期间不占 Playwright 连接，避免和定时爬虫抢 CDP。爬虫切页用 `goto_dms_route`：先 origin 整页跳，再用 `location.hash` 进业务路由，只等 `section.mixButton`；没有工具栏则把 hash 写入地址栏后 `reload` 再等一次。每次导出结束后再做一次同样的 origin 强刷。
 
 `refresh_block_reason()` 任一命中则跳过刷新（本轮不连 CDP）：
 
-1. `exporting.lock` 被存活进程持有  
-2. `crawl_registry.json` 存在有效 `active`  
-3. 当前时间落在某条未完成时刻表的保护窗口内  
+1. `exporting.lock` 被存活进程持有
+2. `crawl_registry.json` 存在有效 `active`
+3. 当前时间落在某条未完成时刻表的保护窗口内
 
-Watchdog（事故车 / VIP，每 30s）：
+会话监控：
 
-1. 先按共享 profile 找回 `browser-state`；没有进程则按同一 profile 拉起 Chromium  
-2. 浏览器活着但没有 DMS 标签时，用 CDP 打开 `https://m-dms.dfmc.com.cn/`，不杀保活  
-3. 页面在登录 / SSO 时状态为 `need_login`，需人工登录（不填账密）  
-4. 只有浏览器确实不存在且拉起失败，才停保活  
-5. 顺带 `observe_dms_session`：只读采样标签 URL / 标题 / 过期文案，写入 `session_monitor.json` 与 `session_events.jsonl`。判定「退出登录」看 SSO/登录页和「登录已过期」等文案，**不**把导航里的「退出登录」按钮算进去。三份控制台仪表盘可看今日次数与最近记录。
+1. 按共享 profile 查找 `browser-state` 与 Chromium 状态
+2. 页面在登录 / SSO 时触发自动补登录或上报 `need_login`
+3. `observe_dms_session` 只读采样标签 URL / 标题 / 过期文案，写入 `session_monitor.json` 与 `session_events.jsonl`（不把导航栏的「退出登录」按钮误判为掉线）
 
 ## 启动参数（避免每次输系统密码）
 
 冷启动 Chromium 时统一带：
 
-- `--disable-extensions`：共享 profile 里残留的 1Password / MetaMask 等扩展不再弹密码
-- `--use-mock-keychain` / `--password-store=basic`：不走 macOS「Chrome Safe Storage」钥匙串
+- `--disable-extensions`：共享 profile 里残留的浏览器扩展不再弹密码
+- `--use-mock-keychain` / `--password-store=basic`：不走系统钥匙串弹窗
 
-已在跑的进程不会自动换参数。下次冷启动生效；换 mock keychain 后已加密的 Cookie 可能读不出来，**可能要重新登一次 DMS**，之后不应再弹系统密码。
-
-冷启动不要再往命令行塞 DMS URL（profile 会恢复上次标签，再加一条 URL 就会变成两页）。启动后只 `ensure_dms_tab`：已有 DMS/SSO/登录页则复用并关掉重复页。
+冷启动不往命令行塞重复 DMS URL（profile 会恢复上次标签）；启动后仅 `ensure_dms_tab` 复用唯一 DMS 页签。
 
 ## 操作注意
 
-1. 不要在某一控制台随意点「断开连接」——会清共享 `browser-state` 并停保活，影响其他爬虫。
-2. 不要并行跑两个导出；锁会拒绝，且共用同一 DMS 标签页。
+1. 生产严禁随意杀停或断开 `keepalive_browser.py`——会影响全部依赖 DMS 数据中台的下游任务。
+2. 不要并行跑两个导出；`exporting.lock` 会互斥保护。
 3. 改业务定时后务必同步 `crawl_schedule.json`。
 
-各仓库简版：
+参考文档：
 
-- [accident-vehicle-reminder/docs/shared-browser-session.md](../accident-vehicle-reminder/docs/shared-browser-session.md)
-- [m-hero-vip-custom-alert/docs/shared-browser-session.md](../m-hero-vip-custom-alert/docs/shared-browser-session.md)
-- 区域报表见 [mhero_district_form/README.md](../mhero_district_form/README.md)「DMS 自动爬取」一节
+- 区域报表与 DMS 数据中台见 [mhero_district_form/README.md](../mhero_district_form/README.md)
+- 事故车提醒见 [accident-vehicle-reminder/docs/operations.md](../accident-vehicle-reminder/docs/operations.md)
