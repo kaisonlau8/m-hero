@@ -111,6 +111,15 @@ class _FakeCasdoor:
     def set_forbidden(self, name, forbidden):
         self.users[name]["isForbidden"] = bool(forbidden)
 
+    def check_password(self, name, password):
+        u = self.users.get(name)
+        return bool(u and u.get("password") == password)
+
+    def set_password(self, name, password, *, need_update_password=True):
+        u = self.users[name]
+        u["password"] = password
+        u["needUpdatePassword"] = bool(need_update_password)
+
 
 def test_normalize_cn_mobile_and_otp_store_security_and_limits(tmp_path: Path):
     assert normalize_cn_mobile("13800138000") == "13800138000"
@@ -324,14 +333,16 @@ def test_account_service_find_by_phone_and_feishu_auto_register(tmp_path: Path):
         svc.register_or_load_feishu_user("13800138003", "已停用员工", policy_file=str(pol_file))
     assert exc_dis.value.status == 403
 
-    # 4) 新飞书用户首次登录：自动注册为「用户（user）」，写入真实姓名与 phone，审计日志零手机号
+    # 4) 新飞书用户首次登录：自动注册为「用户（user）」，写入真实姓名与 phone，且强制首次设密，审计日志零手机号
     res_new = svc.register_or_load_feishu_user("13900139999", "王新人", policy_file=str(pol_file))
     assert res_new["is_new_user"] is True
     assert res_new["name"] == "13900139999"
     assert res_new["display"] == "王新人"
     assert res_new["level"] == "user"
+    assert res_new["need_password_setup"] is True
+    assert res_adm["need_password_setup"] is False
     assert fake.users["13900139999"]["phone"] == "13900139999"
-    assert fake.users["13900139999"]["needUpdatePassword"] is False
+    assert fake.users["13900139999"]["needUpdatePassword"] is True
     assert "report" in res_new["apps"] and "district" not in res_new["apps"]
     audit_txt = audit_file.read_text(encoding="utf-8")
     assert "feishu_register" in audit_txt
@@ -387,10 +398,132 @@ def test_feishu_oauth_open_id_binding_and_auto_register(tmp_path: Path):
     audit_txt = audit_file.read_text(encoding="utf-8")
     assert "陈新同学" in audit_txt and "ou_fresh_999" not in audit_txt
 
-    # 再次登录同一 open_id 幂等复用，不重复建号；停用后被拦 403
+    # 再次登录同一 open_id 幂等复用，不重复建号；未设密仍保持 need_password_setup=True；停用后被拦 403
+    assert r_new["need_password_setup"] is True
+    assert fake.users[exp_uname]["needUpdatePassword"] is True
     r_again = svc.register_or_load_feishu_oauth_user("ou_fresh_999", "陈新同学", policy_file=str(pol_file))
-    assert r_again["is_new_user"] is False and r_again["name"] == exp_uname
+    assert r_again["is_new_user"] is False and r_again["name"] == exp_uname and r_again["need_password_setup"] is True
     fake.set_forbidden(exp_uname, True)
     with pytest.raises(AccountError) as e_dis2:
         svc.register_or_load_feishu_oauth_user("ou_fresh_999", "陈新同学", policy_file=str(pol_file))
     assert e_dis2.value.status == 403
+
+
+def test_password_login_lockout_setup_change_and_global_npw_interception(monkeypatch, tmp_path: Path):
+    from mhero_auth.casdoor_admin import CasdoorAdmin
+
+    # 1) CasdoorAdmin.check_password 严格发 POST /api/check-user-password 含 {"owner", "name", "password"} + Basic Auth
+    captured: list[dict] = []
+
+    def fake_raw(self, method, path, *, query=None, body=None, form=None, token="", basic_auth=None):
+        captured.append({"method": method, "path": path, "body": body, "basic_auth": basic_auth})
+        if body and body.get("owner") == "mhero" and body.get("name") == "13800138001" and body.get("password") == "ValidPass123":
+            return {"status": "ok", "msg": ""}
+        return {"status": "error", "msg": "invalid"}
+
+    monkeypatch.setattr(CasdoorAdmin, "_raw", fake_raw)
+    cd = CasdoorAdmin("http://127.0.0.1:8000", "mhero", {"client_id": "cid", "client_secret": "csec", "username": "svc", "password": "p"})
+    assert cd.check_password("13800138001", "ValidPass123") is True
+    assert captured[-1]["path"] == "/api/check-user-password"
+    assert captured[-1]["body"]["owner"] == "mhero" and captured[-1]["basic_auth"] == ("cid", "csec")
+    assert cd.check_password("13800138001", "WrongPass") is False
+    assert cd.check_password("", "ValidPass123") is False
+
+    # 2) OtpStore 密码登录 5 次输错锁定 15 分钟，过期解锁，登录成功清零
+    clk = _Clock()
+    store = OtpStore("k" * 40, str(tmp_path / "otp-pw.json"), clock=clk)
+    for i in range(4):
+        store.check_password_rate_limit("13800138001", ip="10.0.0.9")
+        r = store.record_password_failure("13800138001", ip="10.0.0.9")
+        assert r["locked"] is False and r["remaining_attempts"] == 4 - i
+    r5 = store.record_password_failure("13800138001", ip="10.0.0.9")
+    assert r5["locked"] is True and r5["retry_after"] == 900
+    with pytest.raises(OtpError) as e_lk:
+        store.check_password_rate_limit("+86 138-0013-8001", ip="10.0.0.9")
+    assert e_lk.value.status == 429 and e_lk.value.code == "password_locked"
+    # 15 分钟后自动解锁，登录成功清零
+    clk.advance(901)
+    store.check_password_rate_limit("13800138001", ip="10.0.0.9")
+    store.record_password_failure("13800138001", ip="10.0.0.9")
+    store.clear_password_failures("13800138001")
+    assert store.record_password_failure("13800138001")["remaining_attempts"] == 4
+
+    # 3) AccountService verify_password_login / complete_password_setup / change_own_password
+    fake = _FakeCasdoor()
+    fake.add_user("13800138001", "刘超管", "AdminPass123", need_update_password=False, phone="13800138001")
+    fake.set_membership("mhero-admin", "13800138001", True)
+    fake.add_user("13800138099", "停用员工", "DisPass1234", need_update_password=False, phone="13800138099")
+    fake.set_forbidden("13800138099", True)
+
+    pol_file = tmp_path / "pol.json"
+    for r in ("readonly_admin", "supervisor", "store", "user"):
+        save_role_template(pol_file, r, DEFAULT_ROLE_TEMPLATES[r]["apps"])
+    audit_file = tmp_path / "pw-audit.log"
+    svc = AccountService(fake, audit_path=str(audit_file), overrides_path="")
+
+    ok_adm = svc.verify_password_login("+86 138-0013-8001", "AdminPass123", policy_file=str(pol_file))
+    assert ok_adm["name"] == "13800138001" and ok_adm["level"] == "admin" and ok_adm["need_password_setup"] is False
+
+    # 错误密码 / 不存在用户统一报 401 防枚举；停用报 403
+    for bad_id, bad_pw in (("13800138001", "WrongPass999"), ("nonexistent_user", "WrongPass999")):
+        with pytest.raises(AccountError) as e_bad:
+            svc.verify_password_login(bad_id, bad_pw, policy_file=str(pol_file))
+        assert e_bad.value.status == 401 and "账号或密码错误" in str(e_bad.value)
+    with pytest.raises(AccountError) as e_dis:
+        svc.verify_password_login("13800138099", "DisPass1234", policy_file=str(pol_file))
+    assert e_dis.value.status == 403
+
+    # 新注册用户强制设密 -> 设密后可用新密码登录 -> 自助改密
+    reg = svc.register_or_load_feishu_user("13900139111", "周新人", policy_file=str(pol_file))
+    assert reg["need_password_setup"] is True
+    with pytest.raises(AccountError):
+        svc.complete_password_setup("13900139111", "weak", actor_display="周新人")
+    svc.complete_password_setup("13900139111", "StrongPass2026", actor_display="周新人")
+    assert fake.users["13900139111"]["needUpdatePassword"] is False
+    ok_new = svc.verify_password_login("13900139111", "StrongPass2026", policy_file=str(pol_file))
+    assert ok_new["need_password_setup"] is False
+    svc.change_own_password("13900139111", "StrongPass2026", "NewStrong2027", actor_display="周新人")
+    assert svc.verify_password_login("13900139111", "NewStrong2027", policy_file=str(pol_file))["name"] == "13900139111"
+    audit_txt = audit_file.read_text(encoding="utf-8")
+    assert "StrongPass2026" not in audit_txt and "NewStrong2027" not in audit_txt and "13900139111" not in audit_txt
+
+    # 4) Authenticator.authorize 全站 npw=True 强制拦截（浏览器 302 跳 /_auth/set-password，API 返回 403）
+    sso_sec = "Z" * 48
+    tok_npw = sign_sso_token(
+        sso_sec,
+        {"sub": "13900139111", "name": "13900139111", "dn": "周新人", "role": "user", "exp": clk() + 3600, "iat": clk(), "npw": True},
+    )
+    tok_ok = sign_sso_token(
+        sso_sec,
+        {"sub": "13900139111", "name": "13900139111", "dn": "周新人", "role": "user", "exp": clk() + 3600, "iat": clk(), "npw": False},
+    )
+    report_auth = Authenticator(
+        AuthConfig(
+            app_name="reportdb",
+            mode="on",
+            login_mode="feishu_otp",
+            base_url="https://m-hero-after-sales-report.41box.com",
+            session_secret="R" * 48,
+            sso_secret=sso_sec,
+            hub_url="https://sso-after-sales.m-hero.com",
+            policy_file=str(pol_file),
+            user_get_paths=["/*"],
+            public_get_paths=["/healthz"],
+            clock=clk,
+        )
+    )
+    d_gw = report_auth.authorize(Request("GET", "/summary", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok_npw}, {}))
+    assert d_gw.kind == "redirect" and d_gw.location == f"https://{GATEWAY_HOST}/_auth/set-password?next=%2Freport%2Fsummary"
+
+    d_api = report_auth.authorize(Request("GET", "/api/summary", {"host": GATEWAY_HOST, "accept": "application/json"}, {"mh_sso": tok_npw}, {}))
+    assert d_api.kind == "deny" and d_api.status == 403 and d_api.json_body["error"] == "password_setup_required"
+
+    d_old = report_auth.authorize(Request("GET", "/summary", {"host": "m-hero-after-sales-report.41box.com", "accept": "text/html"}, {"mh_sso": tok_npw}, {}))
+    assert d_old.kind == "redirect" and d_old.location.startswith("https://sso-after-sales.m-hero.com/_auth/set-password?next=")
+
+    # /healthz 与 /ds/* 依然放行
+    assert report_auth.authorize(Request("GET", "/healthz", {"host": GATEWAY_HOST}, {"mh_sso": tok_npw}, {})).kind == "allow"
+    assert report_auth.authorize(Request("GET", "/ds/brand/logo-blue.png", {"host": GATEWAY_HOST}, {"mh_sso": tok_npw}, {})).kind == "allow"
+
+    # 设密后 npw=False 立即放行
+    assert report_auth.authorize(Request("GET", "/summary", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok_ok}, {})).kind == "allow"

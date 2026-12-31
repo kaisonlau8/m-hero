@@ -9,6 +9,7 @@ otherwise) and it is never logged or returned. Used only by server code (hub acc
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import stat
@@ -57,14 +58,27 @@ class CasdoorAdmin:
         return cls(base, e.get("MHERO_AUTH_ORG", "mhero"), load_credential(path))
 
     # -- http
-    def _raw(self, method: str, path: str, *, query: dict | None = None, body=None, form: dict | None = None, token: str = "") -> dict:
+    def _raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict | None = None,
+        body=None,
+        form: dict | None = None,
+        token: str = "",
+        basic_auth: tuple[str, str] | None = None,
+    ) -> dict:
         url = self.base + path + (("?" + urllib.parse.urlencode(query)) if query else "")
         data, headers = None, {}
         if body is not None:
             data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
         elif form is not None:
             data, headers["Content-Type"] = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
-        if token:
+        if basic_auth is not None:
+            raw_pair = f"{basic_auth[0]}:{basic_auth[1]}".encode("utf-8")
+            headers["Authorization"] = "Basic " + base64.b64encode(raw_pair).decode("ascii")
+        elif token:
             headers["Authorization"] = "Bearer " + token
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=self.timeout) as r:
@@ -110,6 +124,20 @@ class CasdoorAdmin:
 
     def list_roles(self) -> dict[str, dict]:
         return {r["name"]: r for r in (self._api("GET", "/api/get-roles", query={"owner": self.org}) or [])}
+
+    def check_password(self, username: str, password: str) -> bool:
+        """服务端校验用户密码（POST /api/check-user-password，HTTP Basic 鉴权，严禁记录密码明文）。"""
+        uname = str(username or "").strip()
+        pw = str(password or "")
+        if not uname or "/" in uname or not pw:
+            return False
+        r = self._raw(
+            "POST",
+            "/api/check-user-password",
+            body={"owner": self.org, "name": uname, "password": pw},
+            basic_auth=(self._cred["client_id"], self._cred["client_secret"]),
+        )
+        return bool(isinstance(r, dict) and r.get("status") == "ok")
 
     # -- writes
     def ensure_role(self, role_name: str, display_name: str = "") -> bool:

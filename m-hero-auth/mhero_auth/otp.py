@@ -92,6 +92,8 @@ class OtpStore:
         max_phone_per_hour: int = 10,
         max_ip_per_hour: int = 30,
         max_attempts: int = 5,
+        max_password_failures: int = 5,
+        password_lock_seconds: int = 900,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if not secret:
@@ -103,13 +105,23 @@ class OtpStore:
         self.max_phone_per_hour = int(max_phone_per_hour)
         self.max_ip_per_hour = int(max_ip_per_hour)
         self.max_attempts = int(max_attempts)
+        self.max_password_failures = int(max_password_failures)
+        self.password_lock_seconds = int(password_lock_seconds)
         self.clock = clock
         self._lock = threading.RLock()
-        self._mem: dict[str, Any] = {"challenges": {}, "phone_hits": {}, "ip_hits": {}}
+        self._mem: dict[str, Any] = {"challenges": {}, "phone_hits": {}, "ip_hits": {}, "pw_failures": {}, "pw_ip_hits": {}}
 
     @staticmethod
     def _empty_doc() -> dict[str, Any]:
-        return {"challenges": {}, "phone_hits": {}, "ip_hits": {}}
+        return {"challenges": {}, "phone_hits": {}, "ip_hits": {}, "pw_failures": {}, "pw_ip_hits": {}}
+
+    @staticmethod
+    def _pw_key(identifier: str) -> str:
+        raw = str(identifier or "").strip()
+        if not raw:
+            return ""
+        mob = normalize_cn_mobile(raw)
+        return mob if mob else raw.lower()
 
     def _prune(self, doc: dict[str, Any], now: float) -> None:
         hour_ago = now - 3600.0
@@ -139,6 +151,33 @@ class OtpStore:
                     bucket[k] = ts_list
                 else:
                     bucket.pop(k, None)
+
+        pw_window = float(self.password_lock_seconds)
+        pw_fail = doc.get("pw_failures")
+        if isinstance(pw_fail, dict):
+            for k in list(pw_fail.keys()):
+                rec = pw_fail.get(k)
+                if not isinstance(rec, dict):
+                    pw_fail.pop(k, None)
+                    continue
+                lock_until = float(rec.get("lock_until") or 0)
+                last_fail = float(rec.get("last_fail") or 0)
+                if lock_until <= now and (now - last_fail) >= pw_window:
+                    pw_fail.pop(k, None)
+        else:
+            doc["pw_failures"] = {}
+
+        pw_ip = doc.get("pw_ip_hits")
+        if isinstance(pw_ip, dict):
+            cutoff = now - pw_window
+            for k in list(pw_ip.keys()):
+                ts_list = [float(t) for t in (pw_ip.get(k) or []) if float(t) > cutoff]
+                if ts_list:
+                    pw_ip[k] = ts_list
+                else:
+                    pw_ip.pop(k, None)
+        else:
+            doc["pw_ip_hits"] = {}
 
     def _with_doc(self, fn: Callable[[dict[str, Any], float], Any], *, write: bool = True) -> Any:
         now = float(self.clock())
@@ -309,3 +348,76 @@ class OtpStore:
             raise err
         assert res is not None
         return res
+
+    # ------------------------------------------------------------------ 密码登录防爆破限流（连续错 5 次锁定 15 分钟）
+    def check_password_rate_limit(self, identifier: str, ip: str = "") -> None:
+        key = self._pw_key(identifier)
+        client_ip = str(ip or "").strip()
+
+        def _check(doc: dict[str, Any], now: float) -> None:
+            if key:
+                rec = doc["pw_failures"].get(key)
+                if isinstance(rec, dict):
+                    lock_until = float(rec.get("lock_until") or 0)
+                    if lock_until > now:
+                        rem_sec = max(1, int(lock_until - now + 0.999))
+                        rem_min = max(1, (rem_sec + 59) // 60)
+                        raise OtpError(
+                            f"密码连续输错次数过多，账号已暂时锁定，请 {rem_min} 分钟后再试",
+                            code="password_locked",
+                            status=429,
+                            retry_after=rem_sec,
+                            remaining_attempts=0,
+                        )
+            if client_ip:
+                ip_hits = doc["pw_ip_hits"].get(client_ip) or []
+                if len(ip_hits) >= max(20, self.max_password_failures * 4):
+                    raise OtpError(
+                        "当前网络密码尝试过于频繁，请稍后再试",
+                        code="password_ip_locked",
+                        status=429,
+                        retry_after=self.password_lock_seconds,
+                    )
+
+        self._with_doc(_check, write=False)
+
+    def record_password_failure(self, identifier: str, ip: str = "") -> dict[str, Any]:
+        key = self._pw_key(identifier)
+        client_ip = str(ip or "").strip()
+
+        def _record(doc: dict[str, Any], now: float) -> dict[str, Any]:
+            if client_ip:
+                doc["pw_ip_hits"].setdefault(client_ip, []).append(now)
+            if not key:
+                return {"locked": False, "remaining_attempts": self.max_password_failures, "retry_after": 0}
+            rec = doc["pw_failures"].get(key)
+            if not isinstance(rec, dict) or (float(rec.get("lock_until") or 0) <= now and (now - float(rec.get("last_fail") or 0)) >= self.password_lock_seconds):
+                rec = {"count": 0, "lock_until": 0.0, "last_fail": now}
+            # 若此前已锁定且锁期刚过，重新计数
+            if float(rec.get("lock_until") or 0) > 0 and float(rec.get("lock_until") or 0) <= now:
+                rec = {"count": 0, "lock_until": 0.0, "last_fail": now}
+            count = int(rec.get("count") or 0) + 1
+            rec["count"] = count
+            rec["last_fail"] = now
+            if count >= self.max_password_failures:
+                rec["lock_until"] = now + self.password_lock_seconds
+                doc["pw_failures"][key] = rec
+                return {"locked": True, "remaining_attempts": 0, "retry_after": self.password_lock_seconds}
+            doc["pw_failures"][key] = rec
+            return {
+                "locked": False,
+                "remaining_attempts": max(0, self.max_password_failures - count),
+                "retry_after": 0,
+            }
+
+        return self._with_doc(_record, write=True)
+
+    def clear_password_failures(self, identifier: str) -> None:
+        key = self._pw_key(identifier)
+        if not key:
+            return
+
+        def _clear(doc: dict[str, Any], _now: float) -> None:
+            doc["pw_failures"].pop(key, None)
+
+        self._with_doc(_clear, write=True)

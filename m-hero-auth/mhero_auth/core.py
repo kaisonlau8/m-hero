@@ -488,6 +488,7 @@ class Session:
     regions: tuple[str, ...] = ()      # 督导所辖售后区域（标准化名称，如 ("华东区",)）
     store_codes: tuple[str, ...] = ()  # 门店角色绑定的标准门店编码（大写）
     store_names: tuple[str, ...] = ()  # 门店角色绑定的标准门店名称
+    need_password_setup: bool = False  # 首次注册/重置后强制完成密码设置，未完成前全站拦截至 /_auth/set-password
 
     @property
     def is_admin(self) -> bool:
@@ -673,6 +674,7 @@ class Authenticator:
             has_apps="ap" in d,
             gr=gr,
             global_role=g_role,
+            need_password_setup=bool(d.get("npw")),
         )
         if not s.name or self.is_revoked(s):
             return None
@@ -873,6 +875,29 @@ class Authenticator:
                 return Decision("deny", 401, json_body={"error": "unauthorized", "login": self.public_base(req) + AUTH_PREFIX + "/login"})
             nxt = req.path + (("?" + urllib.parse.urlencode(req.query)) if req.query else "")
             return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login?next={urllib.parse.quote(nxt, safe='')}")
+        # 全站强制拦截首次注册/管理员重置后尚未设置密码的新用户（除 /_auth/*、public_paths、/ds/*、/favicon.ico）
+        if s.via == "session" and s.need_password_setup and not (
+            req.path.startswith("/ds/") or req.path == "/favicon.ico" or req.path in BROWSER_PROBE_PATHS
+        ):
+            nxt = req.path + (("?" + urllib.parse.urlencode(req.query)) if req.query else "")
+            if self._request_host(req) == GATEWAY_HOST:
+                pfx = GATEWAY_PREFIX.get(self.cfg.app_name, "")
+                full_next = (pfx + (nxt if nxt.startswith("/") else "/" + nxt)) if (pfx and not nxt.startswith(pfx + "/") and nxt != pfx) else nxt
+                target = f"https://{GATEWAY_HOST}{AUTH_PREFIX}/set-password?next={urllib.parse.quote(full_next, safe='')}"
+            elif self.cfg.app_id == "hub" and not self.cfg.hub_url:
+                target = f"{AUTH_PREFIX}/set-password?next={urllib.parse.quote(nxt, safe='')}"
+            else:
+                full_url = ((self.public_base(req) or "").rstrip("/") + nxt) if self.cfg.app_id != "hub" else nxt
+                target = f"{self._hub_origin(req)}{AUTH_PREFIX}/set-password?next={urllib.parse.quote(full_url, safe='')}"
+            if self.wants_json(req):
+                return Decision(
+                    "deny",
+                    403,
+                    session=s,
+                    json_body={"error": "password_setup_required", "message": "请先完成登录密码设置", "redirect": target},
+                    body="403 请先完成登录密码设置",
+                )
+            return Decision("redirect", 302, location=target, session=s)
         if self.cfg.login_mode != "feishu_otp" and s.rv and s.rv <= self.cfg.clock() and req.method == "GET" and not self.wants_json(req) \
                 and "text/html" in req.h("accept"):
             # time to re-check with Casdoor (silent when the SSO session is alive): picks up role changes / disabled users
@@ -1072,6 +1097,7 @@ class Authenticator:
                 "can_write_global": s.can_write_global,
                 "can_view_config": s.can_view_config,
                 "can_view_details": s.can_view_details,
+                "need_password_setup": s.need_password_setup,
             }, session=s)
         return Decision("deny", 404, body="not found", json_body={"error": "not found"})
 
@@ -1184,6 +1210,7 @@ class Authenticator:
             "ga": ga,
             "gr": gr,
             "iat": now,
+            "npw": bool(data.get("npw")),
         })
         return Decision("redirect", 302, location=nxt, set_cookies=[self._cookie(self.cfg.cookie_name, ck, life)])
 

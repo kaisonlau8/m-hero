@@ -160,9 +160,14 @@ class AccountService:
                     )
                 else:
                     eff_apps = list(existing.get("apps") or [])
-                return {**existing, "apps": eff_apps, "is_new_user": False}
+                return {
+                    **existing,
+                    "apps": eff_apps,
+                    "is_new_user": False,
+                    "need_password_setup": bool(existing.get("need_update_password")),
+                }
 
-            # 首次登录的飞书用户：自动注册为「用户（user）」
+            # 首次登录的飞书用户：自动注册为「用户（user）」，强制首次设置登录密码
             raw_dn = str(feishu_name or "").strip()
             clean_dn = raw_dn if (raw_dn and not normalize_cn_mobile(raw_dn)) else "飞书用户"
             placeholder_pw = secrets.token_urlsafe(18) + "Aa1"
@@ -170,7 +175,7 @@ class AccountService:
                 clean,
                 clean_dn,
                 placeholder_pw,
-                need_update_password=False,
+                need_update_password=True,
                 phone=clean,
                 country_code="CN",
             )
@@ -193,7 +198,8 @@ class AccountService:
                 "disabled": False,
                 "deleted": False,
                 "level": "user",
-                "need_update_password": False,
+                "need_update_password": True,
+                "need_password_setup": True,
                 "apps": user_apps,
                 "is_new_user": True,
             }
@@ -288,7 +294,13 @@ class AccountService:
                         except Exception:
                             pass
                     _bind_oid(existing["name"])
-                    return {**existing, "apps": _eff_apps_for(existing), "is_new_user": False, "feishu_open_id": oid}
+                    return {
+                        **existing,
+                        "apps": _eff_apps_for(existing),
+                        "is_new_user": False,
+                        "need_password_setup": bool(existing.get("need_update_password")),
+                        "feishu_open_id": oid,
+                    }
 
             # 2) 按已绑定的 feishu_open_id 反查账号并复核 Casdoor 状态
             bound_uname = _policy.find_account_by_feishu_open_id(oid, p_file) if p_file else None
@@ -297,7 +309,13 @@ class AccountService:
                 if bound_rec is not None:
                     if bound_rec.get("disabled") or bound_rec.get("deleted"):
                         raise AccountError("该账号已被停用，请联系管理员", 403)
-                    return {**bound_rec, "apps": _eff_apps_for(bound_rec), "is_new_user": False, "feishu_open_id": oid}
+                    return {
+                        **bound_rec,
+                        "apps": _eff_apps_for(bound_rec),
+                        "is_new_user": False,
+                        "need_password_setup": bool(bound_rec.get("need_update_password")),
+                        "feishu_open_id": oid,
+                    }
 
             # 3) 全新飞书员工：拿到了 mobile 直接走手机号注册路径并绑定 open_id
             if clean_mobile:
@@ -312,7 +330,13 @@ class AccountService:
                 if existing_det.get("disabled") or existing_det.get("deleted"):
                     raise AccountError("该账号已被停用，请联系管理员", 403)
                 _bind_oid(existing_det["name"])
-                return {**existing_det, "apps": _eff_apps_for(existing_det), "is_new_user": False, "feishu_open_id": oid}
+                return {
+                    **existing_det,
+                    "apps": _eff_apps_for(existing_det),
+                    "is_new_user": False,
+                    "need_password_setup": bool(existing_det.get("need_update_password")),
+                    "feishu_open_id": oid,
+                }
 
             raw_dn = str(feishu_name or "").strip()
             clean_dn = raw_dn if (raw_dn and not normalize_cn_mobile(raw_dn)) else "飞书用户"
@@ -321,7 +345,7 @@ class AccountService:
                 det_name,
                 clean_dn,
                 placeholder_pw,
-                need_update_password=False,
+                need_update_password=True,
                 phone="",
                 country_code="",
             )
@@ -344,11 +368,112 @@ class AccountService:
                 "disabled": False,
                 "deleted": False,
                 "level": "user",
-                "need_update_password": False,
+                "need_update_password": True,
+                "need_password_setup": True,
                 "apps": user_apps,
                 "is_new_user": True,
                 "feishu_open_id": oid,
             }
+
+    def verify_password_login(
+        self,
+        identifier: str,
+        password: str,
+        *,
+        policy_file: str = "",
+    ) -> dict:
+        """账号（11 位手机号或用户名）+ 密码服务端校验；停用拦截 403，其余失败统一返回 401 防枚举。"""
+        ident = str(identifier or "").strip()
+        pw = str(password or "")
+        if not ident or not pw:
+            raise AccountError("请输入账号和密码", 400)
+        rec = None
+        if normalize_cn_mobile(ident):
+            rec = self.find_by_phone(ident)
+        if rec is None:
+            rec = self._find_by_username(ident)
+        if rec is None:
+            raise AccountError("账号或密码错误", 401)
+        if rec.get("disabled") or rec.get("deleted"):
+            raise AccountError("该账号已被停用，请联系管理员", 403)
+        if not self.c.check_password(rec["name"], pw):
+            raise AccountError("账号或密码错误", 401)
+        p_file = policy_file or _policy.policy_path(overrides_file=self.overrides_path or None)
+        if _policy.policy_file_exists(p_file):
+            eff_apps = list(
+                _policy.resolve_effective_apps(
+                    rec["name"],
+                    rec["level"],
+                    global_admin=(rec["level"] == "admin"),
+                    global_readonly_admin=(rec["level"] == "readonly_admin"),
+                    token_apps=rec.get("apps") or (),
+                    path=p_file,
+                )
+            )
+        else:
+            eff_apps = list(rec.get("apps") or [])
+        return {
+            **rec,
+            "apps": eff_apps,
+            "need_password_setup": bool(rec.get("need_update_password")),
+        }
+
+    def _safe_audit_label(self, username: str, display: str = "") -> str:
+        d = str(display or "").strip()
+        if d and not normalize_cn_mobile(d):
+            return d[:60]
+        u = str(username or "").strip()
+        if u and not normalize_cn_mobile(u) and not u.startswith("fs_"):
+            return u[:60]
+        return "用户"
+
+    def complete_password_setup(
+        self,
+        username: str,
+        new_password: str,
+        *,
+        actor_display: str = "",
+    ) -> dict:
+        """首次注册或管理员重置密码后完成本人密码设置，清除 needUpdatePassword 标志。"""
+        rec = self._find_by_username(username)
+        if rec is None:
+            raise AccountError("账号不存在", 404)
+        if rec.get("disabled") or rec.get("deleted"):
+            raise AccountError("该账号已被停用，请联系管理员", 403)
+        check_password(rec["name"], str(new_password or ""))
+        self.c.set_password(rec["name"], str(new_password), need_update_password=False)
+        lbl = self._safe_audit_label(rec["name"], actor_display or rec.get("display") or "")
+        self.audit(lbl, "password_setup", lbl, "首次登录完成登录密码设置")
+        return {**rec, "need_update_password": False, "need_password_setup": False}
+
+    def change_own_password(
+        self,
+        username: str,
+        old_password: str,
+        new_password: str,
+        *,
+        actor_display: str = "",
+    ) -> dict:
+        """用户自助修改登录密码：验证当前密码、强校验新密码并写零敏感信息审计。"""
+        rec = self._find_by_username(username)
+        if rec is None:
+            raise AccountError("账号不存在", 404)
+        if rec.get("disabled") or rec.get("deleted"):
+            raise AccountError("该账号已被停用，请联系管理员", 403)
+        old_pw = str(old_password or "")
+        new_pw = str(new_password or "")
+        if not old_pw or not new_pw:
+            raise AccountError("请输入当前密码和新密码", 400)
+        if new_pw == old_pw:
+            raise AccountError("新密码不能与当前密码相同", 400)
+        check_password(rec["name"], new_pw)
+        lbl = self._safe_audit_label(rec["name"], actor_display or rec.get("display") or "")
+        if not self.c.check_password(rec["name"], old_pw):
+            self.audit(lbl, "self_password", lbl, "修改密码失败：当前密码不正确", ok=False)
+            raise AccountError("当前密码不正确", 400)
+        self.c.set_password(rec["name"], new_pw, need_update_password=False)
+        self.audit(lbl, "self_password", lbl, "自助修改登录密码")
+        return {**rec, "need_update_password": False, "need_password_setup": False}
 
     def active_admins(self, rows: list[dict] | None = None) -> list[str]:
         return [r["name"] for r in (rows if rows is not None else self.snapshot()) if r["level"] == "admin" and not r["disabled"]]
