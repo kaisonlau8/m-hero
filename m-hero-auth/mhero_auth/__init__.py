@@ -3,7 +3,29 @@
 Flask:   from mhero_auth.flask_adapter import init_app;  init_app(app, "hub")
 FastAPI: from mhero_auth.asgi import AuthMiddleware;   app.add_middleware(AuthMiddleware, app_name="reportdb")
 """
-from .core import AuthConfig, Authenticator, Decision, Request, Session  # noqa: F401
+from .core import (  # noqa: F401
+    SSO_COOKIE_DEFAULT,
+    AuthConfig,
+    Authenticator,
+    Decision,
+    Request,
+    Session,
+    build_sso_cookie,
+    clear_sso_cookie,
+    is_allowed_return_url,
+    mint_sso_ticket,
+    sign_sso_token,
+    verify_sso_ticket,
+    verify_sso_token,
+)
+from .otp import (  # noqa: F401
+    OtpError,
+    OtpStore,
+    generate_otp_code,
+    hash_otp,
+    normalize_cn_mobile,
+    otp_store_path,
+)
 from .policy import (  # noqa: F401
     CANONICAL_REGIONS,
     DEFAULT_ROLE_TEMPLATES,

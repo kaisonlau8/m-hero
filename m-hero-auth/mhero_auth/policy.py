@@ -229,12 +229,16 @@ def _normalize_policy_doc(raw: Any) -> dict[str, Any]:
             if not uname:
                 continue
             use_tpl = cfg.get("use_template_apps")
-            accounts[uname] = {
+            g_role = str(cfg.get("global_role") or "").strip()
+            entry_out: dict[str, Any] = {
                 "regions": normalize_regions(cfg.get("regions")),
                 "store_codes": normalize_store_codes(cfg.get("store_codes")),
                 "use_template_apps": True if use_tpl is None else bool(use_tpl),
                 "custom_apps": _normalize_apps(cfg.get("custom_apps")),
             }
+            if g_role in _roles.ROLES:
+                entry_out["global_role"] = g_role
+            accounts[uname] = entry_out
         doc["accounts"] = accounts
     return doc
 
@@ -340,8 +344,9 @@ def save_account_binding(
     store_codes: Iterable[str] | None = None,
     use_template_apps: bool | None = None,
     custom_apps: Iterable[str] | None = None,
+    global_role: str | None = None,
 ) -> dict[str, Any]:
-    """原子更新单个账号的区域/门店作用域绑定与系统模板开关。"""
+    """原子更新单个账号的区域/门店作用域绑定、全局角色镜像与系统模板开关。"""
     uname = str(username or "").strip().lower()
     if not uname:
         raise ValueError("用户名不能为空")
@@ -349,6 +354,8 @@ def save_account_binding(
         bad = [a for a in custom_apps if a not in _ALL_APP_IDS]
         if bad:
             raise ValueError("未知系统：" + ",".join(bad))
+    if global_role is not None and global_role != "" and global_role not in _roles.ROLES:
+        raise ValueError(f"无效角色：{global_role}")
 
     def _mutate(doc: dict[str, Any]) -> None:
         cur = dict(
@@ -363,6 +370,11 @@ def save_account_binding(
             cur["use_template_apps"] = bool(use_template_apps)
         if custom_apps is not None:
             cur["custom_apps"] = _normalize_apps(custom_apps)
+        if global_role is not None:
+            if global_role:
+                cur["global_role"] = global_role
+            else:
+                cur.pop("global_role", None)
         doc["accounts"][uname] = cur
 
     updated = _atomic_update_policy(path, _mutate)
@@ -401,12 +413,16 @@ def get_account_binding(username: str, path: str | None = None) -> dict[str, Any
     rec = doc["accounts"].get(uname)
     if not isinstance(rec, dict):
         return empty
-    return {
+    out: dict[str, Any] = {
         "regions": list(rec.get("regions") or []),
         "store_codes": list(rec.get("store_codes") or []),
         "use_template_apps": bool(rec.get("use_template_apps", True)),
         "custom_apps": list(rec.get("custom_apps") or []),
     }
+    g_role = str(rec.get("global_role") or "")
+    if g_role in _roles.ROLES:
+        out["global_role"] = g_role
+    return out
 
 
 def resolve_effective_apps(

@@ -14,11 +14,14 @@ import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 
 from .casdoor_admin import ROLE_ADMIN, ROLE_READONLY_ADMIN, ROLE_STORE, ROLE_SUPERVISOR, CasdoorAdmin
 from .core import APP_IDS, APP_LABEL, APP_ROLE_PREFIX
+from .otp import normalize_cn_mobile
+from . import policy as _policy
 from . import roles as _roles
 
 LEVELS = dict(_roles.ROLE_LABEL)        # admin 超级管理员 / readonly_admin 只读管理员 / supervisor 督导 / store 门店 / user 用户
@@ -80,6 +83,120 @@ class AccountService:
                         "apps": [a for a in APP_IDS if n in members.get(self.r_app(a), ())], "last_login": u.get("lastSigninTime") or "",
                         "app_roles": dict(ov.get(n.lower(), {}))})
         return sorted(out, key=lambda x: (x["level"] != "admin", x["name"]))
+
+    def find_by_phone(self, mobile: str) -> dict | None:
+        """按 11 位中国大陆手机号查找 Casdoor 账号（同时兼容 name==phone 与 phone 字段匹配，优先活跃账号）。"""
+        clean = normalize_cn_mobile(mobile)
+        if not clean:
+            return None
+        roles = self.c.list_roles()
+        members = {n: {u.split("/", 1)[-1] for u in (r.get("users") or [])} for n, r in roles.items()}
+        best_deleted: dict | None = None
+        for u in self.c.list_users():
+            n = str(u.get("name") or "")
+            if n in RESERVED:
+                continue
+            by_name = normalize_cn_mobile(n) == clean
+            by_phone = normalize_cn_mobile(u.get("phone")) == clean
+            if not (by_name or by_phone):
+                continue
+            level = (
+                "admin" if n in members.get(self.r_admin, ())
+                else "readonly_admin" if n in members.get(self.r_ro, ())
+                else "supervisor" if n in members.get(self.r_sup, ())
+                else "store" if n in members.get(self.r_store, ())
+                else "user"
+            )
+            rec = {
+                "name": n,
+                "display": str(u.get("displayName") or n),
+                "email": str(u.get("email") or ""),
+                "phone": str(u.get("phone") or ""),
+                "disabled": bool(u.get("isForbidden")),
+                "deleted": bool(u.get("isDeleted")),
+                "level": level,
+                "need_update_password": bool(u.get("needUpdatePassword")),
+                "apps": [a for a in APP_IDS if n in members.get(self.r_app(a), ())],
+            }
+            if not rec["deleted"]:
+                return rec
+            best_deleted = rec
+        return best_deleted
+
+    def register_or_load_feishu_user(
+        self,
+        mobile: str,
+        feishu_name: str = "",
+        *,
+        policy_file: str = "",
+    ) -> dict:
+        """飞书验证码通过后匹配已有账号或首次自动注册为「用户（user）」。绝不重复建号，停用账号直接 403。"""
+        clean = normalize_cn_mobile(mobile)
+        if not clean:
+            raise AccountError("请输入有效的 11 位手机号", 400)
+        with self._lock:
+            existing = self.find_by_phone(clean)
+            if existing is not None:
+                if existing.get("disabled") or existing.get("deleted"):
+                    raise AccountError("该账号已被停用，请联系管理员", 403)
+                # 无损回填已有账号缺失的 Casdoor phone 字段
+                if not normalize_cn_mobile(existing.get("phone")) and hasattr(self.c, "update_user_contact"):
+                    try:
+                        self.c.update_user_contact(existing["name"], phone=clean, country_code="CN")
+                        existing["phone"] = clean
+                    except Exception:
+                        pass
+                p_file = policy_file or _policy.policy_path(overrides_file=self.overrides_path or None)
+                if _policy.policy_file_exists(p_file):
+                    eff_apps = list(
+                        _policy.resolve_effective_apps(
+                            existing["name"],
+                            existing["level"],
+                            global_admin=(existing["level"] == "admin"),
+                            global_readonly_admin=(existing["level"] == "readonly_admin"),
+                            token_apps=existing.get("apps") or (),
+                            path=p_file,
+                        )
+                    )
+                else:
+                    eff_apps = list(existing.get("apps") or [])
+                return {**existing, "apps": eff_apps, "is_new_user": False}
+
+            # 首次登录的飞书用户：自动注册为「用户（user）」
+            raw_dn = str(feishu_name or "").strip()
+            clean_dn = raw_dn if (raw_dn and not normalize_cn_mobile(raw_dn)) else "飞书用户"
+            placeholder_pw = secrets.token_urlsafe(18) + "Aa1"
+            self.c.add_user(
+                clean,
+                clean_dn,
+                placeholder_pw,
+                need_update_password=False,
+                phone=clean,
+                country_code="CN",
+            )
+            p_file = policy_file or _policy.policy_path(overrides_file=self.overrides_path or None)
+            if _policy.policy_file_exists(p_file):
+                tpl_apps = list(_policy.get_role_template_apps("user", p_file))
+            else:
+                tpl_apps = list(_policy.DEFAULT_ROLE_TEMPLATES["user"]["apps"])
+            user_apps = sorted({a for a in tpl_apps if a in APP_IDS} | {"hub"})
+            try:
+                self._set_app_roles(clean, user_apps)
+            except Exception:
+                pass
+            self.audit(clean_dn, "feishu_register", clean_dn, "飞书验证码首次登录自动注册为「用户」")
+            return {
+                "name": clean,
+                "display": clean_dn,
+                "email": "",
+                "phone": clean,
+                "disabled": False,
+                "deleted": False,
+                "level": "user",
+                "need_update_password": False,
+                "apps": user_apps,
+                "is_new_user": True,
+            }
 
     def active_admins(self, rows: list[dict] | None = None) -> list[str]:
         return [r["name"] for r in (rows if rows is not None else self.snapshot()) if r["level"] == "admin" and not r["disabled"]]
@@ -184,7 +301,7 @@ class AccountService:
         self.force_logout(name)
         self.audit(actor, "reset_password", name, "管理员设定新密码，下次登录强制改密；旧会话已作废")
 
-    def set_level(self, actor: str, name: str, level: str) -> None:
+    def set_level(self, actor: str, name: str, level: str, *, force_relogin: bool = True) -> None:
         if level not in LEVELS:
             self._deny(actor, "set_level", name, "身份必须是 超级管理员 / 只读管理员 / 督导 / 门店 / 用户 之一")
         with self._lock:
@@ -197,7 +314,8 @@ class AccountService:
             if t["level"] == "admin" and level != "admin" and not [a for a in self.active_admins(rows) if a != name]:
                 self._deny(actor, "set_level", name, "不能降级最后一名管理员")
             self._set_level_roles(name, level)
-        self.force_logout(name)
+        if force_relogin:
+            self.force_logout(name)
         self.audit(actor, "set_level", name, f"{t['level'] or '-'} -> {level}")
 
     def set_app_role(self, actor: str, name: str, app: str, role: str) -> None:

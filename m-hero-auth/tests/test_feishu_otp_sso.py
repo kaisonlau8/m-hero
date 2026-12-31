@@ -1,0 +1,322 @@
+"""飞书验证码 SSO 共享底座全套单测：OTP 存储/HMAC/冷却/限流/5次锁定/用后即焚、共享 mh_sso、ticket 换签、角色实时升级、自动注册。"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from mhero_auth.accounts import AccountError, AccountService
+from mhero_auth.core import (
+    AuthConfig,
+    Authenticator,
+    GATEWAY_HOST,
+    Request,
+    build_sso_cookie,
+    clear_sso_cookie,
+    is_allowed_return_url,
+    mint_sso_ticket,
+    sign_sso_token,
+    verify_sso_ticket,
+    verify_sso_token,
+)
+from mhero_auth.otp import OtpError, OtpStore, generate_otp_code, hash_otp, normalize_cn_mobile
+from mhero_auth.policy import DEFAULT_ROLE_TEMPLATES, save_account_binding, save_role_template
+
+
+class _Clock:
+    def __init__(self, start: float = 1_750_000_000.0):
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, sec: float) -> None:
+        self.t += sec
+
+
+class _FakeCasdoor:
+    def __init__(self):
+        self.users: dict[str, dict] = {}
+        self.roles: dict[str, dict] = {
+            "mhero-admin": {"name": "mhero-admin", "users": []},
+            "mhero-readonly-admin": {"name": "mhero-readonly-admin", "users": []},
+            "mhero-supervisor": {"name": "mhero-supervisor", "users": []},
+            "mhero-store": {"name": "mhero-store", "users": []},
+        }
+        for aid in ("report", "nss", "accident", "vip", "district", "cleaner", "contacts", "groups", "heroclaw", "hub"):
+            self.roles[f"mhero-app-{aid}"] = {"name": f"mhero-app-{aid}", "users": []}
+        self.contact_updates: list[tuple[str, dict]] = []
+
+    def list_users(self):
+        return [dict(u) for u in self.users.values()]
+
+    def get_user(self, name):
+        u = self.users.get(name)
+        return dict(u) if u else None
+
+    def list_roles(self):
+        return {k: {"name": v["name"], "users": list(v["users"])} for k, v in self.roles.items()}
+
+    def ensure_role(self, role_name, display_name=""):
+        if role_name not in self.roles:
+            self.roles[role_name] = {"name": role_name, "users": []}
+            return True
+        return False
+
+    def set_membership(self, role, user, present):
+        uid = f"mhero/{user}"
+        r = self.roles[role]
+        have = uid in r["users"]
+        if have == present:
+            return False
+        if present:
+            r["users"].append(uid)
+        else:
+            r["users"] = [x for x in r["users"] if x != uid]
+        return True
+
+    def add_user(self, name, display, password, *, need_update_password=True, email="", phone="", country_code="CN"):
+        self.users[name] = {
+            "name": name,
+            "displayName": display,
+            "password": password,
+            "email": email,
+            "phone": phone,
+            "countryCode": country_code if phone else "",
+            "isForbidden": False,
+            "isDeleted": False,
+            "needUpdatePassword": need_update_password,
+        }
+
+    def update_user_contact(self, name, *, phone=None, country_code=None, display_name=None):
+        u = self.users.get(name)
+        if not u:
+            return False
+        upd = {}
+        if phone is not None:
+            u["phone"] = phone
+            upd["phone"] = phone
+        if country_code is not None:
+            u["countryCode"] = country_code
+            upd["countryCode"] = country_code
+        if display_name is not None:
+            u["displayName"] = display_name
+            upd["displayName"] = display_name
+        self.contact_updates.append((name, upd))
+        return True
+
+    def set_forbidden(self, name, forbidden):
+        self.users[name]["isForbidden"] = bool(forbidden)
+
+
+def test_normalize_cn_mobile_and_otp_store_security_and_limits(tmp_path: Path):
+    assert normalize_cn_mobile("13800138000") == "13800138000"
+    assert normalize_cn_mobile(" +86 138-0013-8000 ") == "13800138000"
+    assert normalize_cn_mobile("8613912345678") == "13912345678"
+    assert normalize_cn_mobile("12345678901") == ""
+    assert normalize_cn_mobile("1380013800") == ""
+
+    clk = _Clock()
+    otp_file = tmp_path / "auth-otp.json"
+    store = OtpStore("s" * 40, str(otp_file), clock=clk)
+
+    code = generate_otp_code()
+    assert len(code) == 6 and code.isdigit()
+
+    clean = store.check_can_send("+86 138-0013-8000", client_ip="10.0.0.1")
+    assert clean == "13800138000"
+    store.record_challenge(clean, code, client_ip="10.0.0.1", feishu_name="张三", open_id="ou_zhang")
+
+    # 文件权限 0600 且严禁落盘明文验证码
+    mode = stat.S_IMODE(os.stat(otp_file).st_mode)
+    assert mode == 0o600
+    raw_disk = otp_file.read_text(encoding="utf-8")
+    assert code not in raw_disk
+    assert hash_otp("s" * 40, clean, code) in raw_disk
+
+    # 60 秒发送冷却
+    with pytest.raises(OtpError) as exc_cd:
+        store.check_can_send(clean, client_ip="10.0.0.1")
+    assert exc_cd.value.status == 429 and exc_cd.value.code == "cooldown" and exc_cd.value.retry_after >= 59
+
+    # 连续输错 5 次自动作废
+    wrong_code = "000000" if code != "000000" else "999999"
+    for expect_rem in (4, 3, 2, 1, 0):
+        with pytest.raises(OtpError) as exc_w:
+            store.verify_challenge(clean, wrong_code)
+        assert exc_w.value.remaining_attempts == expect_rem
+    # 作废后即使输入正确验证码也必须拒绝
+    with pytest.raises(OtpError) as exc_gone:
+        store.verify_challenge(clean, code)
+    assert exc_gone.value.code == "missing"
+
+    # 冷却结束后重发 -> 验证成功 -> 用后即焚（不可二次消费）
+    clk.advance(61)
+    code2 = "654321"
+    store.check_can_send(clean, client_ip="10.0.0.1")
+    store.record_challenge(clean, code2, client_ip="10.0.0.1", feishu_name="张三", open_id="ou_zhang")
+    ok = store.verify_challenge(clean, code2)
+    assert ok == {"ok": True, "phone": clean, "feishu_name": "张三", "open_id": "ou_zhang"}
+    with pytest.raises(OtpError):
+        store.verify_challenge(clean, code2)
+
+    # 过期作废测试
+    clk.advance(61)
+    store.record_challenge(clean, "112233", client_ip="10.0.0.1", feishu_name="张三")
+    clk.advance(301)
+    with pytest.raises(OtpError) as exc_exp:
+        store.verify_challenge(clean, "112233")
+    assert exc_exp.value.code == "expired"
+
+    # 单手机号每小时上限 10 次
+    clk2 = _Clock(2_000_000_000.0)
+    store2 = OtpStore("s" * 40, "", max_phone_per_hour=3, max_ip_per_hour=5, cooldown_seconds=1, clock=clk2)
+    for i in range(3):
+        store2.check_can_send("13900001111", client_ip="1.2.3.4")
+        store2.record_challenge("13900001111", f"10000{i}", client_ip="1.2.3.4")
+        clk2.advance(2)
+    with pytest.raises(OtpError) as exc_hr:
+        store2.check_can_send("13900001111", client_ip="1.2.3.4")
+    assert exc_hr.value.code == "phone_rate_limit" and exc_hr.value.status == 429
+
+    # 同 IP 限流（跨不同手机号）
+    for i in range(2):
+        p = f"1390000222{i}"
+        store2.check_can_send(p, client_ip="1.2.3.4")
+        store2.record_challenge(p, f"20000{i}", client_ip="1.2.3.4")
+        clk2.advance(2)
+    with pytest.raises(OtpError) as exc_ip:
+        store2.check_can_send("13900003333", client_ip="1.2.3.4")
+    assert exc_ip.value.code == "ip_rate_limit" and exc_ip.value.status == 429
+
+
+def test_shared_sso_cookie_cross_app_zero_redirect_real_time_role_upgrade_and_ticket(tmp_path: Path):
+    clk = _Clock()
+    sso_sec = "X" * 48
+    pol_file = tmp_path / "permissions-policy.json"
+    rev_file = tmp_path / "auth-revoke.json"
+    for r in ("readonly_admin", "supervisor", "store", "user"):
+        save_role_template(pol_file, r, DEFAULT_ROLE_TEMPLATES[r]["apps"])
+
+    # 1) 验证 sign_sso_token / verify_sso_token / mint_sso_ticket / verify_sso_ticket（含一次性消费与过期）
+    tok = sign_sso_token(sso_sec, {"sub": "13800009999", "name": "13800009999", "dn": "新同事", "role": "user", "exp": clk() + 3600, "iat": clk()})
+    assert verify_sso_token(sso_sec, tok, now=clk())["name"] == "13800009999"
+    assert verify_sso_token("wrong" * 10, tok, now=clk()) is None
+    assert verify_sso_token(sso_sec, tok, now=clk() + 4000) is None
+
+    tkt = mint_sso_ticket(sso_sec, {"name": "13800009999", "dn": "新同事", "role": "user", "next": "/stores"}, ttl=60, now=clk())
+    d1 = verify_sso_ticket(sso_sec, tkt, now=clk())
+    assert d1 is not None and d1["name"] == "13800009999"
+    # 一次性消费，第二次必须拒绝
+    assert verify_sso_ticket(sso_sec, tkt, now=clk()) is None
+
+    ck_hdr = build_sso_cookie(tok, secure=True, max_age=3600)
+    assert "mh_sso=" in ck_hdr and "Path=/" in ck_hdr and "HttpOnly" in ck_hdr and "Secure" in ck_hdr
+    assert "Max-Age=0" in clear_sso_cookie(secure=True)
+    assert is_allowed_return_url("https://sso-after-sales.m-hero.com/timeout/groups")
+    assert is_allowed_return_url("https://oa-m-hero.41box.com/")
+    assert not is_allowed_return_url("https://evil.example.com/phish")
+
+    # 2) 子系统（cleaner，拥有独立 session_secret，仅共享 sso_secret）直接识别 mh_sso，零跳转放行，且超过 12h 不触发 rv 重登
+    cleaner_auth = Authenticator(
+        AuthConfig(
+            app_name="cleaner",
+            mode="on",
+            login_mode="feishu_otp",
+            base_url="https://store-timeout-cleaner.41box.com",
+            session_secret="C" * 48,
+            sso_secret=sso_sec,
+            hub_url="https://sso-after-sales.m-hero.com",
+            policy_file=str(pol_file),
+            revoke_file=str(rev_file),
+            user_get_paths=["/"],
+            clock=clk,
+        )
+    )
+    req_sso = Request("GET", "/", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok}, {})
+    dec = cleaner_auth.authorize(req_sso)
+    assert dec.kind == "allow" and dec.session is not None
+    assert dec.session.name == "13800009999" and dec.session.role == "user"
+
+    # 3) 即使过去 15 小时（> 12h revalidate_hours），feishu_otp 模式下绝不把用户踢回 /_auth/login
+    clk.advance(15 * 3600)
+    tok_long = sign_sso_token(sso_sec, {"sub": "13800009999", "name": "13800009999", "dn": "新同事", "role": "user", "exp": clk() + 86400, "rv": clk() - 3600, "iat": clk()})
+    dec_long = cleaner_auth.authorize(Request("GET", "/", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok_long}, {}))
+    assert dec_long.kind == "allow"
+
+    # 4) 超管在 policy.json 写入 global_role="supervisor" + regions=["华东区"] -> 无需重登立即生效新角色与区域！
+    save_account_binding(pol_file, "13800009999", global_role="supervisor", regions=["华东区"])
+    dec_up = cleaner_auth.authorize(Request("GET", "/", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok_long}, {}))
+    assert dec_up.kind == "allow" and dec_up.session.role == "supervisor"
+    assert dec_up.session.regions == ("华东区",)
+
+    # 5) 写入 revoke_file 后立即强制下线 -> 302 跳统一网关 /_auth/login
+    rev_file.write_text(json.dumps({"13800009999": clk() + 1}), encoding="utf-8")
+    dec_rev = cleaner_auth.authorize(Request("GET", "/groups", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok_long}, {}))
+    assert dec_rev.kind == "redirect" and dec_rev.location == "/_auth/login?next=%2Fgroups"
+    # 子系统 /_auth/login 在网关下拼接前缀 /timeout/groups 并跳至根 /_auth/login
+    dec_login = cleaner_auth.authorize(Request("GET", "/_auth/login", {"host": GATEWAY_HOST}, {}, {"next": "/groups"}))
+    assert dec_login.kind == "redirect" and dec_login.location == "/_auth/login?next=%2Ftimeout%2Fgroups"
+    # 旧独立子域 /_auth/login 跳 Hub 全量 URL；ticket 回调签发本地 mh_cleaner Cookie
+    dec_old = cleaner_auth.authorize(Request("GET", "/_auth/login", {"host": "store-timeout-cleaner.41box.com"}, {}, {"next": "/groups"}))
+    assert dec_old.kind == "redirect" and "https://sso-after-sales.m-hero.com/_auth/login?next=" in dec_old.location
+    tkt2 = mint_sso_ticket(sso_sec, {"name": "13800009999", "dn": "新同事", "role": "supervisor", "ap": ["cleaner"], "next": "/groups"}, now=clk())
+    dec_cb = cleaner_auth.authorize(Request("GET", "/_auth/callback", {"host": "store-timeout-cleaner.41box.com"}, {}, {"ticket": tkt2}))
+    assert dec_cb.kind == "redirect" and dec_cb.location == "/groups"
+    assert any(c.startswith("mh_cleaner=") for c in dec_cb.set_cookies)
+
+    # 6) 子系统 /_auth/logout 清理 mh_cleaner + mh_sso 并跳回根 /_auth/logout
+    dec_lo = cleaner_auth.authorize(Request("GET", "/_auth/logout", {"host": GATEWAY_HOST}, {"mh_sso": tok_long}, {}))
+    assert dec_lo.kind == "redirect" and dec_lo.location == "/_auth/logout"
+    assert any(c.startswith("mh_cleaner=;") for c in dec_lo.set_cookies)
+    assert any(c.startswith("mh_sso=;") for c in dec_lo.set_cookies)
+
+
+def test_account_service_find_by_phone_and_feishu_auto_register(tmp_path: Path):
+    fake = _FakeCasdoor()
+    # 模拟生产现状：已有 11 位手机号超管（phone 字段为空）+ 字母用户名督导（phone 字段有值）+ 停用账号
+    fake.add_user("13800138001", "刘超管", "OldPass1234", need_update_password=False, phone="")
+    fake.set_membership("mhero-admin", "13800138001", True)
+    fake.add_user("zhangsan", "张督导", "OldPass1234", need_update_password=False, phone="+8613800138002")
+    fake.set_membership("mhero-supervisor", "zhangsan", True)
+    fake.add_user("13800138003", "已停用员工", "OldPass1234", need_update_password=False, phone="13800138003")
+    fake.set_forbidden("13800138003", True)
+
+    pol_file = tmp_path / "permissions-policy.json"
+    for r in ("readonly_admin", "supervisor", "store", "user"):
+        save_role_template(pol_file, r, DEFAULT_ROLE_TEMPLATES[r]["apps"])
+    audit_file = tmp_path / "accounts-audit.log"
+    svc = AccountService(fake, audit_path=str(audit_file), overrides_path="")
+
+    # 1) 已有 11 位号超管：精准匹配保留 admin 身份，静默回填 phone，绝不新建重复账号
+    res_adm = svc.register_or_load_feishu_user("13800138001", "刘超管", policy_file=str(pol_file))
+    assert res_adm["is_new_user"] is False
+    assert res_adm["name"] == "13800138001" and res_adm["level"] == "admin"
+    assert fake.users["13800138001"]["phone"] == "13800138001"
+
+    # 2) 已有字母用户名督导：按 phone 字段命中并保留 supervisor 身份
+    res_sup = svc.register_or_load_feishu_user("13800138002", "张督导", policy_file=str(pol_file))
+    assert res_sup["is_new_user"] is False
+    assert res_sup["name"] == "zhangsan" and res_sup["level"] == "supervisor"
+
+    # 3) 停用账号拦截 403
+    with pytest.raises(AccountError) as exc_dis:
+        svc.register_or_load_feishu_user("13800138003", "已停用员工", policy_file=str(pol_file))
+    assert exc_dis.value.status == 403
+
+    # 4) 新飞书用户首次登录：自动注册为「用户（user）」，写入真实姓名与 phone，审计日志零手机号
+    res_new = svc.register_or_load_feishu_user("13900139999", "王新人", policy_file=str(pol_file))
+    assert res_new["is_new_user"] is True
+    assert res_new["name"] == "13900139999"
+    assert res_new["display"] == "王新人"
+    assert res_new["level"] == "user"
+    assert fake.users["13900139999"]["phone"] == "13900139999"
+    assert fake.users["13900139999"]["needUpdatePassword"] is False
+    assert "report" in res_new["apps"] and "district" not in res_new["apps"]
+    audit_txt = audit_file.read_text(encoding="utf-8")
+    assert "feishu_register" in audit_txt
+    assert "王新人" in audit_txt
+    assert "13900139999" not in audit_txt

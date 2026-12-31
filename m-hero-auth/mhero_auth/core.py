@@ -14,12 +14,13 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 log = logging.getLogger("mhero_auth")
 
@@ -81,6 +82,136 @@ def _csv(v: str | None) -> list[str]:
     return [x.strip() for x in (v or "").replace("\n", ",").split(",") if x.strip()]
 
 
+# --------------------------------------------------------------------------- shared SSO token / ticket helpers
+SSO_COOKIE_DEFAULT = "mh_sso"
+_SSO_TOKEN_PREFIX = "mhero_sso_v1"
+_SSO_TICKET_PREFIX = "mhero_sso_ticket_v1"
+_CONSUMED_TICKETS_LOCK = threading.Lock()
+_CONSUMED_TICKETS: dict[str, float] = {}
+
+
+def sign_sso_token(sso_secret: str, payload: dict[str, Any]) -> str:
+    """使用共享 MHERO_AUTH_SSO_SECRET 签发跨系统共享 SSO Token（mh_sso）。"""
+    if not sso_secret:
+        raise ValueError("sso_secret is required")
+    body = _b64e(json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    mac = hmac.new(sso_secret.encode("utf-8"), (_SSO_TOKEN_PREFIX + "." + body).encode("utf-8"), hashlib.sha256).digest()
+    return body + "." + _b64e(mac)
+
+
+def verify_sso_token(sso_secret: str, token: str, *, now: float | None = None) -> dict[str, Any] | None:
+    """校验跨系统共享 SSO Token（验签 + exp 检查）；无效或过期返回 None。"""
+    if not sso_secret or not token or "." not in token:
+        return None
+    try:
+        body, mac = token.rsplit(".", 1)
+        exp_mac = hmac.new(sso_secret.encode("utf-8"), (_SSO_TOKEN_PREFIX + "." + body).encode("utf-8"), hashlib.sha256).digest()
+        if not hmac.compare_digest(_b64e(exp_mac), mac):
+            return None
+        d = json.loads(_b64d(body))
+        if not isinstance(d, dict):
+            return None
+        cur = time.time() if now is None else float(now)
+        if float(d.get("exp") or 0) <= cur:
+            return None
+        return d
+    except Exception:
+        return None
+
+
+def mint_sso_ticket(sso_secret: str, payload: dict[str, Any], ttl: int = 60, *, now: float | None = None) -> str:
+    """签发 60 秒一次性跨子域 SSO 票据（供旧 *.41box.com 独立域回跳 /_auth/callback?ticket=... 换签本地 Cookie）。"""
+    if not sso_secret:
+        raise ValueError("sso_secret is required")
+    cur = time.time() if now is None else float(now)
+    envelope = {
+        "typ": "sso_ticket",
+        "jti": secrets.token_urlsafe(12),
+        "exp": cur + max(5, int(ttl)),
+        "data": dict(payload),
+    }
+    body = _b64e(json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    mac = hmac.new(sso_secret.encode("utf-8"), (_SSO_TICKET_PREFIX + "." + body).encode("utf-8"), hashlib.sha256).digest()
+    return body + "." + _b64e(mac)
+
+
+def verify_sso_ticket(sso_secret: str, ticket: str, *, now: float | None = None) -> dict[str, Any] | None:
+    """校验并一次性消费跨子域 SSO 票据；过期、篡改或重复使用返回 None。"""
+    if not sso_secret or not ticket or "." not in ticket:
+        return None
+    try:
+        body, mac = ticket.rsplit(".", 1)
+        exp_mac = hmac.new(sso_secret.encode("utf-8"), (_SSO_TICKET_PREFIX + "." + body).encode("utf-8"), hashlib.sha256).digest()
+        if not hmac.compare_digest(_b64e(exp_mac), mac):
+            return None
+        env = json.loads(_b64d(body))
+        if not isinstance(env, dict) or env.get("typ") != "sso_ticket":
+            return None
+        cur = time.time() if now is None else float(now)
+        exp = float(env.get("exp") or 0)
+        if exp <= cur:
+            return None
+        jti = str(env.get("jti") or "")
+        data = env.get("data")
+        if not jti or not isinstance(data, dict):
+            return None
+        with _CONSUMED_TICKETS_LOCK:
+            if len(_CONSUMED_TICKETS) > 4096:
+                for k in [k for k, v in _CONSUMED_TICKETS.items() if v <= cur]:
+                    _CONSUMED_TICKETS.pop(k, None)
+            if jti in _CONSUMED_TICKETS:
+                return None
+            _CONSUMED_TICKETS[jti] = exp
+        return dict(data)
+    except Exception:
+        return None
+
+
+def build_sso_cookie(
+    token: str,
+    *,
+    secure: bool = True,
+    max_age: int = 720 * 3600,
+    cookie_name: str = SSO_COOKIE_DEFAULT,
+    domain: str = "",
+    path: str = "/",
+) -> str:
+    """构造共享 SSO Cookie 的 Set-Cookie 头值。"""
+    parts = [f"{cookie_name}={token}", f"Path={path}", f"Max-Age={int(max_age)}", "HttpOnly", "SameSite=Lax"]
+    if secure:
+        parts.append("Secure")
+    if domain:
+        parts.append(f"Domain={domain}")
+    return "; ".join(parts)
+
+
+def clear_sso_cookie(
+    *,
+    secure: bool = True,
+    cookie_name: str = SSO_COOKIE_DEFAULT,
+    domain: str = "",
+    path: str = "/",
+) -> str:
+    return build_sso_cookie("", secure=secure, max_age=0, cookie_name=cookie_name, domain=domain, path=path)
+
+
+def is_allowed_return_url(url: str, *, extra_hosts: Iterable[str] = ()) -> bool:
+    """校验跨域名回跳目标是否属于受信任的猛士售后域（sso-after-sales.m-hero.com / *.41box.com / 显式白名单）。"""
+    u = str(url or "").strip()
+    if not u or "\\" in u or "\r" in u or "\n" in u:
+        return False
+    p = urllib.parse.urlsplit(u)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    host = p.hostname.lower()
+    extras = {str(h or "").strip().lower() for h in extra_hosts if str(h or "").strip()}
+    if host == GATEWAY_HOST or host.endswith(".41box.com") or host in extras:
+        return p.scheme == "https" or host in extras
+    if host in ("127.0.0.1", "localhost"):
+        return True
+    return False
+
+
 # --------------------------------------------------------------------------- config
 @dataclass
 class AuthConfig:
@@ -93,6 +224,10 @@ class AuthConfig:
     client_secret: str = ""
     base_url: str = ""                    # public URL of THIS app, e.g. https://oa-m-hero.41box.com
     session_secret: str = ""
+    sso_secret: str = ""                  # MHERO_AUTH_SSO_SECRET: shared across all apps for mh_sso & cross-domain tickets
+    login_mode: str = "casdoor"           # casdoor | feishu_otp
+    sso_cookie_name: str = SSO_COOKIE_DEFAULT
+    custom_auth_routes: set[str] = field(default_factory=set)  # routes under /_auth handled by host app (e.g. Hub OTP login)
     session_hours: float = 720.0           # 30 days
     revalidate_hours: float = 12.0        # re-check with Casdoor (silent SSO) this often on page loads: role changes/disables take effect
     cookie_name: str = ""                 # default mh_<app>
@@ -121,6 +256,14 @@ class AuthConfig:
     revoke_file: str = ""                 # MHERO_AUTH_REVOKE_FILE: hub writes {"<user>": epoch}; sessions issued before are void
     clock: Callable[[], float] = time.time
     http_timeout: float = 8.0
+
+    def __post_init__(self):
+        if not self.cookie_name and self.app_name:
+            self.cookie_name = "mh_" + self.app_name.replace("-", "_")
+        if not self.sso_secret:
+            self.sso_secret = self.session_secret
+        if self.cookie_secure is None:
+            self.cookie_secure = self.base_url.startswith("https://")
 
     @property
     def app_id(self) -> str:
@@ -158,6 +301,9 @@ class AuthConfig:
             client_secret=g("CLIENT_SECRET"),
             base_url=g("BASE_URL").rstrip("/"),
             session_secret=g("SESSION_SECRET"),
+            sso_secret=(g("SSO_SECRET") or g("SESSION_SECRET")),
+            login_mode=(g("LOGIN_MODE", "casdoor") or "casdoor").strip().lower(),
+            sso_cookie_name=(g("SSO_COOKIE_NAME", SSO_COOKIE_DEFAULT) or SSO_COOKIE_DEFAULT).strip(),
             session_hours=float(g("SESSION_HOURS", "720") or 720),
             revalidate_hours=float(g("REVALIDATE_HOURS", "12") or 12),
             hub_url=g("HUB_URL"),
@@ -186,7 +332,14 @@ class AuthConfig:
             if k in ("public_paths", "public_get_paths", "admin_paths", "supervisor_write_paths", "account_paths",
                      "any_role_paths", "user_get_paths"):
                 v = list(getattr(cfg, k)) + list(v)       # code defaults extend env
+            elif k == "custom_auth_routes":
+                v = set(v or ())
             setattr(cfg, k, v)
+        if not cfg.sso_secret:
+            cfg.sso_secret = cfg.session_secret
+        cfg.login_mode = (cfg.login_mode or "casdoor").strip().lower()
+        if cfg.login_mode not in ("casdoor", "feishu_otp"):
+            raise ValueError(f"MHERO_AUTH_LOGIN_MODE must be casdoor|feishu_otp, got {cfg.login_mode!r}")
         cfg.mode = cfg.mode.lower()
         if cfg.mode not in ("on", "off", "audit"):
             raise ValueError(f"MHERO_AUTH must be on|audit|off, got {cfg.mode!r}")
@@ -200,6 +353,13 @@ class AuthConfig:
 
     def validate(self):
         if self.mode == "off":
+            return
+        if self.login_mode == "feishu_otp":
+            sec = self.sso_secret or self.session_secret
+            if not sec:
+                raise RuntimeError(f"mhero_auth[{self.app_name}] login_mode=feishu_otp requires MHERO_AUTH_SSO_SECRET or MHERO_AUTH_SESSION_SECRET")
+            if len(sec) < 32:
+                raise RuntimeError("MHERO_AUTH_SSO_SECRET / MHERO_AUTH_SESSION_SECRET must be >= 32 chars")
             return
         missing = [n for n in ("issuer", "client_id", "client_secret", "base_url", "session_secret") if not getattr(self, n)]
         if missing:
@@ -396,20 +556,50 @@ class Authenticator:
         return self._cookie(name, "", 0, path)
 
     def session_from(self, req: Request) -> Session | None:
+        now = self.cfg.clock()
+        d: dict[str, Any] | None = None
         tok = req.cookies.get(self.cfg.cookie_name)
-        d = self._unsign(tok) if tok else None
-        if not d or d.get("app") != self.cfg.app_name or d.get("exp", 0) <= self.cfg.clock():
+        if tok:
+            cand = self._unsign(tok)
+            if cand and cand.get("app") == self.cfg.app_name and float(cand.get("exp") or 0) > now:
+                d = cand
+        if d is None:
+            sso_tok = req.cookies.get(self.cfg.sso_cookie_name)
+            sso_sec = self.cfg.sso_secret or self.cfg.session_secret
+            if sso_tok and sso_sec:
+                d = verify_sso_token(sso_sec, sso_tok, now=now)
+        if not d:
             return None
         g_role = d.get("role") if d.get("role") in ROLE_LEVEL else "user"
-        s = Session(d["sub"], d["name"], d.get("dn", d["name"]), d.get("em", ""), g_role, d["exp"], d.get("rv", 0.0),
-                    apps=tuple(d.get("ap") or ()), ga=bool(d.get("ga")), iat=float(d.get("iat") or 0), has_apps="ap" in d,
-                    gr=bool(d.get("gr")), global_role=g_role)
-        if self.is_revoked(s):
+        ga = bool(d.get("ga")) or g_role == "admin"
+        gr = bool(d.get("gr")) or g_role == "readonly_admin"
+        s = Session(
+            str(d.get("sub") or d.get("name") or ""),
+            str(d.get("name") or ""),
+            str(d.get("dn") or d.get("name") or ""),
+            str(d.get("em") or ""),
+            g_role,
+            float(d.get("exp") or 0),
+            float(d.get("rv") or 0.0),
+            apps=tuple(d.get("ap") or ()),
+            ga=ga,
+            iat=float(d.get("iat") or 0),
+            has_apps="ap" in d,
+            gr=gr,
+            global_role=g_role,
+        )
+        if not s.name or self.is_revoked(s):
             return None
-        s.role = effective_role(g_role, s.name, self.cfg.app_id, global_admin=s.ga, path=self.cfg.overrides_file)
         p_file = self.cfg.effective_policy_file
         has_pol = _policy.policy_file_exists(p_file)
         if has_pol:
+            binding = _policy.get_account_binding(s.name, p_file)
+            pol_role = binding.get("global_role") or ""
+            if pol_role in ROLE_LEVEL:
+                g_role = pol_role
+                s.global_role = g_role
+                s.ga = (g_role == "admin")
+                s.gr = (g_role == "readonly_admin")
             s.apps = _policy.resolve_effective_apps(
                 s.name,
                 g_role,
@@ -419,9 +609,9 @@ class Authenticator:
                 path=p_file,
             )
             s.has_apps = True
-            binding = _policy.get_account_binding(s.name, p_file)
         else:
-            binding = {"regions": [], "store_codes": [], "use_template_apps": True, "custom_apps": []}
+            binding = {"regions": [], "store_codes": [], "use_template_apps": True, "custom_apps": [], "global_role": ""}
+        s.role = effective_role(g_role, s.name, self.cfg.app_id, global_admin=s.ga, path=self.cfg.overrides_file)
         if s.role == "supervisor" or g_role == "supervisor":
             s.regions = _policy.resolve_supervisor_regions(
                 s.name,
@@ -561,6 +751,9 @@ class Authenticator:
         if mode == "off":
             return Decision("allow", session=Session("anon", "anonymous", "anonymous", "", "admin", 0, via="auth-off"))
         if req.path.startswith(AUTH_PREFIX + "/"):
+            route = req.path[len(AUTH_PREFIX):]
+            if self.cfg.login_mode == "feishu_otp" and route in self.cfg.custom_auth_routes:
+                return Decision("allow", session=self.session_from(req))
             return self.handle_auth_route(req)
         d = self._decide(req)
         if mode == "audit" and d.kind != "allow":
@@ -588,7 +781,7 @@ class Authenticator:
                 return Decision("deny", 401, json_body={"error": "unauthorized", "login": self.public_base(req) + AUTH_PREFIX + "/login"})
             nxt = req.path + (("?" + urllib.parse.urlencode(req.query)) if req.query else "")
             return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login?next={urllib.parse.quote(nxt, safe='')}")
-        if s.rv and s.rv <= self.cfg.clock() and req.method == "GET" and not self.wants_json(req) \
+        if self.cfg.login_mode != "feishu_otp" and s.rv and s.rv <= self.cfg.clock() and req.method == "GET" and not self.wants_json(req) \
                 and "text/html" in req.h("accept"):
             # time to re-check with Casdoor (silent when the SSO session is alive): picks up role changes / disabled users
             nxt = req.path + (("?" + urllib.parse.urlencode(req.query)) if req.query else "")
@@ -790,9 +983,30 @@ class Authenticator:
             }, session=s)
         return Decision("deny", 404, body="not found", json_body={"error": "not found"})
 
+    def _hub_origin(self, req: Request) -> str:
+        if self._request_host(req) == GATEWAY_HOST:
+            return f"https://{GATEWAY_HOST}"
+        if self.cfg.hub_url:
+            return self.cfg.hub_url.rstrip("/")
+        return f"https://{GATEWAY_HOST}"
+
     def _login(self, req: Request) -> Decision:
-        state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         nxt = self._safe_next(req.query.get("next", "/"))
+        if self.cfg.login_mode == "feishu_otp":
+            if self._request_host(req) == GATEWAY_HOST:
+                pfx = GATEWAY_PREFIX.get(self.cfg.app_name, "")
+                if pfx and not nxt.startswith(pfx + "/") and nxt != pfx:
+                    full_next = pfx + (nxt if nxt.startswith("/") else "/" + nxt)
+                else:
+                    full_next = nxt
+                return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login?next={urllib.parse.quote(full_next, safe='')}")
+            full_url = (self.public_base(req) or "").rstrip("/") + nxt
+            return Decision(
+                "redirect",
+                302,
+                location=f"{self._hub_origin(req)}{AUTH_PREFIX}/login?next={urllib.parse.quote(full_url, safe='')}",
+            )
+        state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         ck = self._sign({"app": self.cfg.app_name, "st": state, "n": nonce, "next": nxt, "exp": self.cfg.clock() + 600})
         q = urllib.parse.urlencode({"client_id": self.cfg.client_id, "response_type": "code", "scope": "openid profile email",
                                     "redirect_uri": self.public_base(req) + AUTH_PREFIX + "/callback", "state": state, "nonce": nonce})
@@ -824,7 +1038,66 @@ class Authenticator:
         )
         return self._fail(400, msg, html=html)
 
+    def _callback_ticket(self, req: Request, ticket: str) -> Decision:
+        """Consume a short-lived cross-domain SSO ticket minted by Hub and issue local app session cookie."""
+        sso_sec = self.cfg.sso_secret or self.cfg.session_secret
+        data = verify_sso_ticket(sso_sec, ticket, now=self.cfg.clock())
+        if not data or not data.get("name"):
+            return self._fail(401, "登录凭证已过期或无效，请重新登录")
+        name = str(data.get("name") or "")
+        dn = str(data.get("dn") or name)
+        em = str(data.get("em") or "")
+        role = str(data.get("role") or "user")
+        if role not in ROLE_LEVEL:
+            role = "user"
+        ga = bool(data.get("ga")) or role == "admin"
+        gr = bool(data.get("gr")) or role == "readonly_admin"
+        apps = tuple(data.get("ap") or ())
+        nxt = self._safe_next(str(data.get("next") or req.query.get("next") or "/"))
+        nxt_path = urllib.parse.urlsplit(nxt).path
+        p_file = self.cfg.effective_policy_file
+        has_pol = _policy.policy_file_exists(p_file)
+        if has_pol:
+            binding = _policy.get_account_binding(name, p_file)
+            if binding.get("global_role") in ROLE_LEVEL:
+                role = binding["global_role"]
+                ga = (role == "admin")
+                gr = (role == "readonly_admin")
+            eff_apps = _policy.resolve_effective_apps(
+                name, role, global_admin=ga, global_readonly_admin=gr, token_apps=apps, path=p_file
+            )
+        else:
+            eff_apps = apps
+        can_enter = (
+            ga
+            or (self.cfg.app_id == "hub" and (has_pol or bool(eff_apps)))
+            or (not has_pol and gr)
+            or (self.cfg.app_id in eff_apps)
+            or self._match(nxt_path, self.cfg.app_exempt_paths)
+        )
+        if (self.cfg.require_app or has_pol) and not can_enter:
+            return self._no_app(name=dn)
+        now = self.cfg.clock()
+        life = int(self.cfg.session_hours * 3600)
+        ck = self._sign({
+            "app": self.cfg.app_name,
+            "sub": str(data.get("sub") or name),
+            "name": name,
+            "dn": dn,
+            "em": em,
+            "role": role,
+            "exp": now + life,
+            "rv": 0.0,
+            "ap": list(eff_apps),
+            "ga": ga,
+            "gr": gr,
+            "iat": now,
+        })
+        return Decision("redirect", 302, location=nxt, set_cookies=[self._cookie(self.cfg.cookie_name, ck, life)])
+
     def _callback(self, req: Request) -> Decision:
+        if req.query.get("ticket"):
+            return self._callback_ticket(req, req.query["ticket"])
         if not req.query.get("code") and not req.query.get("error") and not req.query.get("state"):
             return Decision("redirect", 302, location="/")      # coming back from the Casdoor logout (post_logout_redirect_uri = this URL)
         st = self._unsign(req.cookies.get(self.cfg.cookie_name + "_st", "") or "")
@@ -904,6 +1177,13 @@ class Authenticator:
 
     def _logout(self, req: Request) -> Decision:
         clear = [self._clear(self.cfg.cookie_name)]
+        if self.cfg.login_mode == "feishu_otp":
+            clear.append(clear_sso_cookie(secure=bool(self.cfg.cookie_secure), cookie_name=self.cfg.sso_cookie_name, domain=self.cfg.cookie_domain))
+            if self.cfg.app_name != "hub":
+                if self._request_host(req) == GATEWAY_HOST:
+                    return Decision("redirect", 302, location=f"{AUTH_PREFIX}/logout", set_cookies=clear)
+                return Decision("redirect", 302, location=f"{self._hub_origin(req)}{AUTH_PREFIX}/logout", set_cookies=clear)
+            return Decision("redirect", 302, location=f"{AUTH_PREFIX}/login", set_cookies=clear)
         # end Casdoor SSO session as well, then come back to this app (which will ask for login again)
         loc = f"{self.sso_front(req)}/api/logout?" + urllib.parse.urlencode(
             {"post_logout_redirect_uri": self.public_base(req) + AUTH_PREFIX + "/callback", "client_id": self.cfg.client_id})

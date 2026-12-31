@@ -156,10 +156,59 @@ class CasdoorAdmin:
             self._api("POST", "/api/update-role", query={"id": f"{self.org}/{role}"}, body=r)
             return True
 
-    def add_user(self, name: str, display: str, password: str, *, need_update_password: bool = True, email: str = "") -> None:
-        self._api("POST", "/api/add-user", body={
-            "owner": self.org, "name": name, "displayName": display or name, "password": password, "type": "normal-user",
-            "email": email, "signupApplication": "mhero-sso", "needUpdatePassword": bool(need_update_password)})
+    def add_user(
+        self,
+        name: str,
+        display: str,
+        password: str,
+        *,
+        need_update_password: bool = True,
+        email: str = "",
+        phone: str = "",
+        country_code: str = "CN",
+    ) -> None:
+        body = {
+            "owner": self.org,
+            "name": name,
+            "displayName": display or name,
+            "password": password,
+            "type": "normal-user",
+            "email": email,
+            "signupApplication": "mhero-sso",
+            "needUpdatePassword": bool(need_update_password),
+        }
+        if phone:
+            body["phone"] = phone
+            if country_code:
+                body["countryCode"] = country_code
+        self._api("POST", "/api/add-user", body=body)
+
+    def update_user_contact(
+        self,
+        name: str,
+        *,
+        phone: str | None = None,
+        country_code: str | None = None,
+        display_name: str | None = None,
+    ) -> bool:
+        """无损回填已有账号缺失的手机号、区号或姓名字段（绝不改动密码、角色或停用状态）。"""
+        u = self.get_user(name)
+        if u is None:
+            return False
+        cols: list[str] = []
+        if phone is not None:
+            u["phone"] = phone
+            cols.append("phone")
+        if country_code is not None:
+            u["countryCode"] = country_code
+            cols.append("country_code")
+        if display_name is not None:
+            u["displayName"] = display_name
+            cols.append("display_name")
+        if not cols:
+            return False
+        self._api("POST", "/api/update-user", query={"id": self._uid(name), "columns": ",".join(cols)}, body=u)
+        return True
 
     def set_password(self, name: str, password: str, *, need_update_password: bool = True) -> None:
         """Admin-set password (old password blank is allowed for org admins) + force change at next login."""
