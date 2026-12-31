@@ -79,6 +79,7 @@ class AccountService:
                      else "supervisor" if n in members.get(self.r_sup, ())
                      else "store" if n in members.get(self.r_store, ()) else "user")
             out.append({"name": n, "display": u.get("displayName") or n, "email": u.get("email") or "",
+                        "phone": str(u.get("phone") or ""),
                         "disabled": bool(u.get("isForbidden")), "level": level, "need_update_password": bool(u.get("needUpdatePassword")),
                         "apps": [a for a in APP_IDS if n in members.get(self.r_app(a), ())], "last_login": u.get("lastSigninTime") or "",
                         "app_roles": dict(ov.get(n.lower(), {}))})
@@ -474,6 +475,173 @@ class AccountService:
         self.c.set_password(rec["name"], new_pw, need_update_password=False)
         self.audit(lbl, "self_password", lbl, "自助修改登录密码")
         return {**rec, "need_update_password": False, "need_password_setup": False}
+
+    def get_account_phone(self, username: str) -> str:
+        """获取账号当前绑定的 11 位中国大陆手机号；账号停用/删除 403，不存在 404，未绑定返回空串。"""
+        rec = self._find_by_username(username)
+        if rec is None:
+            raise AccountError("账号不存在", 404)
+        if rec.get("disabled") or rec.get("deleted"):
+            raise AccountError("该账号已被停用，请联系管理员", 403)
+        return normalize_cn_mobile(rec.get("phone")) or normalize_cn_mobile(rec.get("name"))
+
+    def change_own_password_by_otp(
+        self,
+        username: str,
+        new_password: str,
+        *,
+        actor_display: str = "",
+    ) -> dict:
+        """通过飞书验证码自助修改登录密码（免输当前密码），强校验复杂度并写零敏感信息审计。"""
+        rec = self._find_by_username(username)
+        if rec is None:
+            raise AccountError("账号不存在", 404)
+        if rec.get("disabled") or rec.get("deleted"):
+            raise AccountError("该账号已被停用，请联系管理员", 403)
+        new_pw = str(new_password or "")
+        check_password(rec["name"], new_pw)
+        bound_ph = normalize_cn_mobile(rec.get("phone")) or normalize_cn_mobile(rec.get("name"))
+        if bound_ph and bound_ph.lower() != rec["name"].lower():
+            check_password(bound_ph, new_pw)
+        self.c.set_password(rec["name"], new_pw, need_update_password=False)
+        lbl = self._safe_audit_label(rec["name"], actor_display or rec.get("display") or "")
+        self.audit(lbl, "self_password_otp", lbl, "通过飞书验证码自助修改登录密码")
+        return {**rec, "need_update_password": False, "need_password_setup": False}
+
+    def check_can_bind_phone(
+        self,
+        username: str,
+        new_mobile: str,
+        *,
+        policy_file: str = "",
+        verified_open_id: str = "",
+    ) -> str:
+        """校验目标手机号是否可由当前账号绑定/更换；非法或同号 400，他人占用或飞书 open_id 冲突 409。"""
+        rec = self._find_by_username(username)
+        if rec is None:
+            raise AccountError("账号不存在", 404)
+        if rec.get("disabled") or rec.get("deleted"):
+            raise AccountError("该账号已被停用，请联系管理员", 403)
+        clean = normalize_cn_mobile(new_mobile)
+        if not clean:
+            raise AccountError("请输入有效的 11 位手机号", 400)
+        cur_ph = normalize_cn_mobile(rec.get("phone")) or normalize_cn_mobile(rec.get("name"))
+        if cur_ph == clean:
+            raise AccountError("新手机号与当前已绑定手机号相同，无需重复更换", 400)
+
+        self_low = rec["name"].lower()
+        other_ph = self.find_by_phone(clean)
+        if other_ph is not None and other_ph["name"].lower() != self_low:
+            raise AccountError("该手机号已被其他账号使用，请核对后重试", 409)
+        other_u = self._find_by_username(clean)
+        if other_u is not None and other_u["name"].lower() != self_low:
+            raise AccountError("该手机号已被其他账号使用，请核对后重试", 409)
+
+        oid = str(verified_open_id or "").strip()
+        if oid:
+            p_file = policy_file or _policy.policy_path(overrides_file=self.overrides_path or None)
+            if p_file and _policy.policy_file_exists(p_file):
+                oid_owner = _policy.find_account_by_feishu_open_id(oid, p_file)
+                if oid_owner and oid_owner.lower() != self_low:
+                    owner_rec = self._find_by_username(oid_owner)
+                    if owner_rec is not None and not owner_rec.get("deleted"):
+                        raise AccountError("该手机号对应的飞书账号已关联其他系统账号，请联系管理员处理", 409)
+        return clean
+
+    def change_own_phone(
+        self,
+        username: str,
+        new_mobile: str,
+        *,
+        verified_open_id: str = "",
+        feishu_name: str = "",
+        actor_display: str = "",
+        policy_file: str = "",
+    ) -> dict:
+        """通过飞书验证码绑定/更换手机号（登录账号）：原子重命名 Casdoor 用户、迁移全部角色/策略/覆写并吊销旧会话。"""
+        with self._lock:
+            p_file = policy_file or _policy.policy_path(overrides_file=self.overrides_path or None)
+            clean = self.check_can_bind_phone(
+                username,
+                new_mobile,
+                policy_file=p_file,
+                verified_open_id=verified_open_id,
+            )
+            rec = self._find_by_username(username)
+            if rec is None:
+                raise AccountError("账号不存在", 404)
+            old_name = rec["name"]
+            self.c.rename_user(old_name, clean, phone=clean, country_code="CN")
+
+            # 若原姓名为占位/内部标识且飞书返回了真实姓名，顺手无损回填
+            cur_disp = str(rec.get("display") or "").strip()
+            clean_fn = str(feishu_name or "").strip()
+            needs_name_fill = (
+                not cur_disp
+                or cur_disp == old_name
+                or cur_disp.startswith("fs_")
+                or cur_disp == "飞书用户"
+                or bool(normalize_cn_mobile(cur_disp))
+            )
+            final_disp = cur_disp
+            if needs_name_fill and clean_fn and not normalize_cn_mobile(clean_fn):
+                try:
+                    if hasattr(self.c, "update_user_contact"):
+                        self.c.update_user_contact(clean, display_name=clean_fn)
+                    elif hasattr(self.c, "set_display"):
+                        self.c.set_display(clean, clean_fn)
+                    final_disp = clean_fn
+                except Exception:
+                    pass
+
+            oid = str(verified_open_id or "").strip()
+            if p_file and (_policy.policy_file_exists(p_file) or oid):
+                _policy.rename_account_binding(
+                    p_file,
+                    old_name,
+                    clean,
+                    feishu_open_id=(oid or None),
+                )
+            if self.overrides_path:
+                _roles.rename_override_user(self.overrides_path, old_name, clean)
+            if old_name.lower() != clean.lower():
+                self.force_logout(old_name)
+
+            fresh = self._find_by_username(clean) or {
+                **rec,
+                "name": clean,
+                "phone": clean,
+                "display": final_disp or rec.get("display") or clean,
+            }
+            if final_disp:
+                fresh["display"] = final_disp
+            if _policy.policy_file_exists(p_file):
+                eff_apps = list(
+                    _policy.resolve_effective_apps(
+                        fresh["name"],
+                        fresh["level"],
+                        global_admin=(fresh["level"] == "admin"),
+                        global_readonly_admin=(fresh["level"] == "readonly_admin"),
+                        token_apps=fresh.get("apps") or (),
+                        path=p_file,
+                    )
+                )
+            else:
+                eff_apps = list(fresh.get("apps") or [])
+
+            lbl = self._safe_audit_label(clean, actor_display or fresh.get("display") or "")
+            self.audit(lbl, "self_bind_phone", lbl, "通过飞书验证码绑定/更换登录手机号")
+            return {
+                "old_name": old_name,
+                "name": fresh["name"],
+                "display": fresh.get("display") or lbl,
+                "email": fresh.get("email") or "",
+                "phone": clean,
+                "level": fresh.get("level") or rec.get("level") or "user",
+                "apps": eff_apps,
+                "need_update_password": bool(fresh.get("need_update_password")),
+                "need_password_setup": bool(fresh.get("need_update_password")),
+            }
 
     def active_admins(self, rows: list[dict] | None = None) -> list[str]:
         return [r["name"] for r in (rows if rows is not None else self.snapshot()) if r["level"] == "admin" and not r["disabled"]]

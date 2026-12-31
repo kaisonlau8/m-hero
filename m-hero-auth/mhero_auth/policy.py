@@ -405,6 +405,50 @@ def save_account_binding(
     return dict(updated["accounts"][uname])
 
 
+def rename_account_binding(
+    path: str,
+    old_username: str,
+    new_username: str,
+    *,
+    feishu_open_id: str | None = None,
+) -> dict[str, Any]:
+    """原子将 `permissions-policy.json` 中账号绑定（角色/区域/门店/自定义系统/只读约束/open_id）从 old_username 迁移至 new_username。"""
+    old_u = str(old_username or "").strip().lower()
+    new_u = str(new_username or "").strip().lower()
+    if not old_u or not new_u:
+        raise ValueError("用户名不能为空")
+
+    def _mutate(doc: dict[str, Any]) -> None:
+        accounts = doc["accounts"]
+        if old_u == new_u:
+            cur = dict(
+                accounts.get(new_u)
+                or {"regions": [], "store_codes": [], "use_template_apps": True, "custom_apps": []}
+            )
+            if feishu_open_id is not None and str(feishu_open_id).strip():
+                cur["feishu_open_id"] = str(feishu_open_id).strip()
+            accounts[new_u] = cur
+            return
+
+        old_rec = accounts.pop(old_u, None)
+        existing_new = accounts.get(new_u)
+        if isinstance(old_rec, dict):
+            target = dict(old_rec)
+        elif isinstance(existing_new, dict):
+            target = dict(existing_new)
+        else:
+            target = {"regions": [], "store_codes": [], "use_template_apps": True, "custom_apps": []}
+
+        if feishu_open_id is not None and str(feishu_open_id).strip():
+            target["feishu_open_id"] = str(feishu_open_id).strip()
+
+        if old_rec is not None or existing_new is not None or target.get("feishu_open_id"):
+            accounts[new_u] = target
+
+    updated = _atomic_update_policy(path, _mutate)
+    return dict(updated["accounts"].get(new_u) or {})
+
+
 def find_account_by_feishu_open_id(open_id: str, path: str | None = None) -> str | None:
     """按已绑定的飞书 open_id 反查账号名；未命中或策略文件不可读时返回 None。"""
     oid = str(open_id or "").strip()

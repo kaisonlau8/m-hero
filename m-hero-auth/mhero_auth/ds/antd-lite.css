@@ -3108,11 +3108,11 @@ body:has(.ds-fb-modal-backdrop.is-open, .hc-modal-mask.is-open, .hc-modal-backdr
   overflow: hidden !important;
   overscroll-behavior: none !important;
 }
-/* 统一居中浮层反馈弹窗（MheroFeedback.modal / MheroFeedback.confirm，z-index 1100，内边距 24px，不挤压文档流） */
+/* 统一居中浮层反馈弹窗（MheroFeedback.modal / MheroFeedback.confirm，z-index 1950 盖过所有业务弹窗且位于 toast 之下，内边距 24px） */
 .ds-fb-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: var(--ant-z-modal, 1100);
+  z-index: 1950;
   background: var(--color-overlay, rgba(15, 23, 42, .45));
   display: flex;
   align-items: center;

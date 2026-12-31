@@ -259,3 +259,50 @@ class CasdoorAdmin:
             raise CasdoorError("user not found")
         u["displayName"] = display
         self._api("POST", "/api/update-user", query={"id": self._uid(name), "columns": "display_name"}, body=u)
+
+    def rename_user(
+        self,
+        old_name: str,
+        new_name: str,
+        *,
+        phone: str | None = None,
+        country_code: str = "CN",
+    ) -> None:
+        """原子重命名 Casdoor 用户并同步迁移其所有角色成员资格（绝不包含 password 列以保留原密码哈希）。"""
+        with self._lock:
+            old_n = str(old_name or "").strip()
+            new_n = str(new_name or "").strip()
+            old_uid = self._uid(old_n)
+            new_uid = self._uid(new_n)
+            u = self.get_user(old_n)
+            if u is None:
+                raise CasdoorError("user not found")
+            if old_n == new_n:
+                if phone is not None:
+                    self.update_user_contact(old_n, phone=phone, country_code=country_code)
+                return
+            if self.get_user(new_n) is not None:
+                raise CasdoorError("target user already exists")
+            u["name"] = new_n
+            if phone is not None:
+                u["phone"] = phone
+                u["countryCode"] = country_code
+                cols = "name,phone,country_code"
+            else:
+                cols = "name"
+            self._api("POST", "/api/update-user", query={"id": old_uid, "columns": cols}, body=u)
+            if self.get_user(new_n) is None:
+                raise CasdoorError("rename user verification failed")
+            for role_name, role in self.list_roles().items():
+                users = list(role.get("users") or [])
+                if old_uid not in users:
+                    continue
+                dedup: list[str] = []
+                seen: set[str] = set()
+                for item in users:
+                    mapped = new_uid if item == old_uid else item
+                    if mapped not in seen:
+                        seen.add(mapped)
+                        dedup.append(mapped)
+                role["users"] = dedup
+                self._api("POST", "/api/update-role", query={"id": f"{self.org}/{role_name}"}, body=role)

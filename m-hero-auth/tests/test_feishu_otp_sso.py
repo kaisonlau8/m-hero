@@ -120,6 +120,28 @@ class _FakeCasdoor:
         u["password"] = password
         u["needUpdatePassword"] = bool(need_update_password)
 
+    def rename_user(self, old_name, new_name, *, phone=None, country_code="CN"):
+        from mhero_auth.casdoor_admin import CasdoorError
+        if old_name not in self.users:
+            raise CasdoorError("user not found")
+        if old_name == new_name:
+            if phone is not None:
+                self.update_user_contact(old_name, phone=phone, country_code=country_code)
+            return
+        if new_name in self.users:
+            raise CasdoorError("target user already exists")
+        u = self.users.pop(old_name)
+        u["name"] = new_name
+        if phone is not None:
+            u["phone"] = phone
+            u["countryCode"] = country_code
+        self.users[new_name] = u
+        old_uid = f"mhero/{old_name}"
+        new_uid = f"mhero/{new_name}"
+        for role in self.roles.values():
+            if old_uid in role["users"]:
+                role["users"] = list(dict.fromkeys(new_uid if x == old_uid else x for x in role["users"]))
+
 
 def test_normalize_cn_mobile_and_otp_store_security_and_limits(tmp_path: Path):
     assert normalize_cn_mobile("13800138000") == "13800138000"
@@ -527,3 +549,135 @@ def test_password_login_lockout_setup_change_and_global_npw_interception(monkeyp
 
     # 设密后 npw=False 立即放行
     assert report_auth.authorize(Request("GET", "/summary", {"host": GATEWAY_HOST, "accept": "text/html"}, {"mh_sso": tok_ok}, {})).kind == "allow"
+
+
+def test_otp_purpose_isolation_and_rename_user_full_migration(tmp_path: Path):
+    from mhero_auth.casdoor_admin import CasdoorAdmin
+    from mhero_auth.policy import get_account_binding, find_account_by_feishu_open_id
+    from mhero_auth.roles import load_overrides, write_override
+
+    # 1) OtpStore 按 purpose 隔离：不同用途不互相触发冷却、跨用途严禁重放、小时总量共享
+    clk = _Clock()
+    store = OtpStore("P" * 40, str(tmp_path / "otp.json"), clock=clk, max_phone_per_hour=10)
+    assert hash_otp("P" * 40, "13800138001", "111222") == hash_otp("P" * 40, "13800138001", "111222", purpose="login")
+    assert hash_otp("P" * 40, "13800138001", "111222", purpose="pwd:alice") != hash_otp("P" * 40, "13800138001", "111222")
+
+    store.check_can_send("13800138001", client_ip="10.0.0.1")
+    store.record_challenge("13800138001", "111222", client_ip="10.0.0.1")
+    # 刚用 login 发过码，立即申请 pwd:13800138001 不被登录 60s 冷却拦截
+    store.check_can_send("13800138001", client_ip="10.0.0.1", purpose="pwd:13800138001")
+    store.record_challenge("13800138001", "333444", client_ip="10.0.0.1", purpose="pwd:13800138001")
+    # 登录码不能用于 pwd 用途，pwd 码不能用于 login 或 bind 用途
+    with pytest.raises(OtpError):
+        store.verify_challenge("13800138001", "111222", purpose="pwd:13800138001")
+    with pytest.raises(OtpError):
+        store.verify_challenge("13800138001", "333444", purpose="login")
+    with pytest.raises(OtpError):
+        store.verify_challenge("13800138001", "333444", purpose="bind:13800138001")
+    # 对应 purpose 验证通过且一次即焚
+    assert store.verify_challenge("13800138001", "333444", purpose="pwd:13800138001")["ok"] is True
+    with pytest.raises(OtpError):
+        store.verify_challenge("13800138001", "333444", purpose="pwd:13800138001")
+
+    # 2) CasdoorAdmin.rename_user API 契约验证：更新 columns 不含 password，且迁移所有角色
+    mem_users = {"fs_abc12345678901": {"owner": "mhero", "name": "fs_abc12345678901", "displayName": "张测试", "phone": ""}}
+    mem_roles = {
+        "mhero-supervisor": {"owner": "mhero", "name": "mhero-supervisor", "users": ["mhero/fs_abc12345678901", "mhero/other"]},
+        "mhero-app-report": {"owner": "mhero", "name": "mhero-app-report", "users": ["mhero/fs_abc12345678901"]},
+    }
+    adm = CasdoorAdmin("http://127.0.0.1:8000", "mhero", {"client_id": "c", "client_secret": "s", "username": "u", "password": "p"})
+
+    def fake_api(method, path, *, query=None, body=None, form=None):
+        if path == "/api/get-user":
+            nm = (query or {}).get("id", "").split("/", 1)[-1]
+            return dict(mem_users[nm]) if nm in mem_users else None
+        if path == "/api/update-user":
+            old_n = (query or {}).get("id", "").split("/", 1)[-1]
+            assert "password" not in str((query or {}).get("columns") or "")
+            rec = mem_users.pop(old_n)
+            rec.update({"name": body["name"], "phone": body.get("phone", ""), "countryCode": body.get("countryCode", "")})
+            mem_users[rec["name"]] = rec
+            return True
+        if path == "/api/get-roles":
+            return [dict(r, users=list(r["users"])) for r in mem_roles.values()]
+        if path == "/api/update-role":
+            rname = (query or {}).get("id", "").split("/", 1)[-1]
+            mem_roles[rname] = dict(body)
+            return True
+        return None
+
+    adm._api = fake_api
+    adm.rename_user("fs_abc12345678901", "13900139888", phone="13900139888", country_code="CN")
+    assert "13900139888" in mem_users and "fs_abc12345678901" not in mem_users
+    assert "mhero/13900139888" in mem_roles["mhero-supervisor"]["users"]
+    assert "mhero/fs_abc12345678901" not in mem_roles["mhero-supervisor"]["users"]
+    assert "mhero/13900139888" in mem_roles["mhero-app-report"]["users"]
+
+    # 3) roles.rename_override_user & policy.rename_account_binding & AccountService 全链路迁移
+    ov_path = str(tmp_path / "ov.json")
+    pol_path = str(tmp_path / "pol.json")
+    rev_path = str(tmp_path / "rev.json")
+    aud_path = str(tmp_path / "aud.log")
+    for r in ("readonly_admin", "supervisor", "store", "user"):
+        save_role_template(pol_path, r, DEFAULT_ROLE_TEMPLATES[r]["apps"])
+    write_override(ov_path, "fs_0011223344556677", "nss", "readonly_admin")
+    save_account_binding(
+        pol_path,
+        "fs_0011223344556677",
+        regions=["华南区"],
+        use_template_apps=False,
+        custom_apps=["report", "nss", "hub"],
+        global_role="supervisor",
+        readonly_apps=["nss"],
+        feishu_open_id="ou_fs_user_1",
+    )
+
+    fake = _FakeCasdoor()
+    fake.add_user("fs_0011223344556677", "飞书用户", "OrigPass1234", need_update_password=False, phone="")
+    fake.set_membership("mhero-supervisor", "fs_0011223344556677", True)
+    fake.set_membership("mhero-app-report", "fs_0011223344556677", True)
+    fake.add_user("13800138002", "他人账号", "OtherPass123", need_update_password=False, phone="13800138002")
+    save_account_binding(pol_path, "13800138002", feishu_open_id="ou_other_person")
+
+    svc = AccountService(fake, audit_path=aud_path, revoke_path=rev_path, overrides_path=ov_path, clock=clk)
+    assert svc.get_account_phone("fs_0011223344556677") == ""
+    assert any(r["name"] == "13800138002" and r["phone"] == "13800138002" for r in svc.snapshot())
+
+    # 冲突拦截 409（已被他人占用手机号 / 飞书 open_id 关联他人）
+    with pytest.raises(AccountError) as e_dup:
+        svc.check_can_bind_phone("fs_0011223344556677", "13800138002", policy_file=pol_path)
+    assert e_dup.value.status == 409
+    with pytest.raises(AccountError) as e_oid:
+        svc.check_can_bind_phone("fs_0011223344556677", "13900139777", policy_file=pol_path, verified_open_id="ou_other_person")
+    assert e_oid.value.status == 409
+
+    # 执行换绑：Casdoor 重命名 + 角色/policy/overrides 迁移 + 旧账号 force_logout + 零手机号审计
+    res = svc.change_own_phone(
+        "fs_0011223344556677",
+        "13900139777",
+        verified_open_id="ou_fs_user_1",
+        feishu_name="李换绑",
+        policy_file=pol_path,
+    )
+    assert res["old_name"] == "fs_0011223344556677" and res["name"] == "13900139777" and res["display"] == "李换绑"
+    assert res["level"] == "supervisor" and "report" in res["apps"] and "nss" in res["apps"]
+    assert svc.get_account_phone("13900139777") == "13900139777"
+    assert fake.check_password("13900139777", "OrigPass1234") is True
+    assert load_overrides(ov_path).get("13900139777") == {"nss": "readonly_admin"}
+    assert "fs_0011223344556677" not in load_overrides(ov_path)
+    assert stat.S_IMODE(os.stat(ov_path).st_mode) == 0o600
+    b_new = get_account_binding("13900139777", pol_path)
+    assert b_new["regions"] == ["华南区"] and b_new["readonly_apps"] == ["nss"] and b_new["feishu_open_id"] == "ou_fs_user_1"
+    assert find_account_by_feishu_open_id("ou_fs_user_1", pol_path) == "13900139777"
+    rev_doc = json.loads(Path(rev_path).read_text(encoding="utf-8"))
+    assert "fs_0011223344556677" in rev_doc
+
+    # 免原密码 OTP 改密 + 审计零敏感泄露
+    svc.change_own_password_by_otp("13900139777", "OtpReset2027", actor_display="李换绑")
+    assert fake.check_password("13900139777", "OtpReset2027") is True
+    # 同号再绑被 400 拒绝
+    with pytest.raises(AccountError) as e_same:
+        svc.check_can_bind_phone("13900139777", "13900139777", policy_file=pol_path)
+    assert e_same.value.status == 400
+    aud_txt = Path(aud_path).read_text(encoding="utf-8")
+    assert "13900139777" not in aud_txt and "OtpReset2027" not in aud_txt and "OrigPass1234" not in aud_txt

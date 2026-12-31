@@ -53,12 +53,16 @@ def generate_otp_code() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
-def hash_otp(secret: str, phone: str, code: str) -> str:
-    """计算 HMAC-SHA256 摘要，避免明文验证码落盘。"""
+def hash_otp(secret: str, phone: str, code: str, *, purpose: str = "") -> str:
+    """计算 HMAC-SHA256 摘要，避免明文验证码落盘；按用途隔离以防跨场景重放。"""
     if not secret:
         raise ValueError("OTP signing secret is required")
-    msg = f"mhero-otp:{phone}:{code}".encode("utf-8")
-    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    p = str(purpose or "").strip()
+    if not p or p == "login":
+        raw = f"mhero-otp:{phone}:{code}"
+    else:
+        raw = f"mhero-otp:{p}:{phone}:{code}"
+    return hmac.new(secret.encode("utf-8"), raw.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class OtpError(Exception):
@@ -218,15 +222,23 @@ class OtpStore:
                         raise
                 return res
 
-    def check_can_send(self, phone: str, *, client_ip: str = "") -> str:
-        """校验手机号合法性、60 秒冷却、单号每小时 10 次与同 IP 每小时 30 次限流；通过返回归一化 11 位手机号。"""
+    @staticmethod
+    def _challenge_key(clean_phone: str, purpose: str = "") -> str:
+        p = str(purpose or "").strip()
+        if not p or p == "login":
+            return clean_phone
+        return f"{p}:{clean_phone}"
+
+    def check_can_send(self, phone: str, *, client_ip: str = "", purpose: str = "") -> str:
+        """校验手机号合法性、60 秒冷却（按用途隔离）、单号每小时 10 次与同 IP 每小时 30 次限流；通过返回归一化 11 位手机号。"""
         clean = normalize_cn_mobile(phone)
         if not clean:
             raise OtpError("请输入有效的 11 位手机号", code="invalid_phone", status=400)
         ip = str(client_ip or "").strip()
+        ch_key = self._challenge_key(clean, purpose)
 
         def _check(doc: dict[str, Any], now: float) -> str:
-            rec = doc["challenges"].get(clean)
+            rec = doc["challenges"].get(ch_key)
             if isinstance(rec, dict):
                 sent_at = float(rec.get("sent_at") or 0)
                 elapsed = now - sent_at
@@ -267,6 +279,7 @@ class OtpStore:
         client_ip: str = "",
         feishu_name: str = "",
         open_id: str = "",
+        purpose: str = "",
     ) -> dict[str, Any]:
         """落盘保存验证码 HMAC 摘要（严禁落明文码）并累计限流计数。"""
         clean = normalize_cn_mobile(phone)
@@ -275,14 +288,15 @@ class OtpStore:
         code_s = str(code or "").strip()
         if not _RE_CODE_6.fullmatch(code_s):
             raise OtpError("验证码格式不正确", code="invalid_code", status=400)
-        digest = hash_otp(self.secret, clean, code_s)
+        digest = hash_otp(self.secret, clean, code_s, purpose=purpose)
+        ch_key = self._challenge_key(clean, purpose)
         ip = str(client_ip or "").strip()
         clean_name = str(feishu_name or "").strip()[:60]
         clean_oid = str(open_id or "").strip()[:120]
 
         def _write(doc: dict[str, Any], now: float) -> dict[str, Any]:
             exp = now + self.ttl_seconds
-            doc["challenges"][clean] = {
+            doc["challenges"][ch_key] = {
                 "hmac": digest,
                 "exp": exp,
                 "sent_at": now,
@@ -297,7 +311,7 @@ class OtpStore:
 
         return self._with_doc(_write, write=True)
 
-    def verify_challenge(self, phone: str, code: str) -> dict[str, Any]:
+    def verify_challenge(self, phone: str, code: str, *, purpose: str = "") -> dict[str, Any]:
         """一次性校验验证码：通过立即作废并返回缓存的飞书姓名与 open_id；错误累计，满 5 次立即作废。"""
         clean = normalize_cn_mobile(phone)
         if not clean:
@@ -305,10 +319,11 @@ class OtpStore:
         code_s = re.sub(r"\s+", "", str(code or ""))
         if not _RE_CODE_6.fullmatch(code_s):
             raise OtpError("请输入 6 位数字验证码", code="invalid_code", status=400)
-        got_digest = hash_otp(self.secret, clean, code_s)
+        got_digest = hash_otp(self.secret, clean, code_s, purpose=purpose)
+        ch_key = self._challenge_key(clean, purpose)
 
         def _verify(doc: dict[str, Any], now: float) -> tuple[dict[str, Any] | None, OtpError | None]:
-            rec = doc["challenges"].get(clean)
+            rec = doc["challenges"].get(ch_key)
             if not isinstance(rec, dict) or not rec.get("hmac"):
                 return None, OtpError("验证码已失效或尚未获取，请重新获取", code="missing", status=400)
             if float(rec.get("exp") or 0) <= now:

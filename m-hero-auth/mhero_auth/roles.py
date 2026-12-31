@@ -138,6 +138,58 @@ def write_override(path: str, user: str, app_id: str, role: str | None) -> dict:
     return mine
 
 
+def rename_override_user(path: str, old_user: str, new_user: str) -> None:
+    """将单系统单独角色覆写记录从 old_user 原子迁移到 new_user（0600 原子替换，支持跨进程 flock）。"""
+    p = str(path or "").strip()
+    old_k = (old_user or "").strip().lower()
+    new_k = (new_user or "").strip().lower()
+    if not p or not old_k or not new_k or old_k == new_k:
+        return
+    abs_p = os.path.abspath(p)
+    parent = os.path.dirname(abs_p)
+    if not os.path.exists(abs_p):
+        return
+    os.makedirs(parent, exist_ok=True)
+    with _lock, open(abs_p + ".lock", "a", encoding="utf-8") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            with open(abs_p, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        if not isinstance(data, dict):
+            raise ValueError("单独角色文件格式损坏，已拒绝写入（避免覆盖）")
+        moved: dict[str, str] = {}
+        changed = False
+        for k in list(data.keys()):
+            if str(k).strip().lower() == old_k:
+                val = data.pop(k)
+                if isinstance(val, dict):
+                    moved.update(val)
+                changed = True
+        if not changed:
+            return
+        existing_new = data.get(new_k)
+        merged = dict(existing_new) if isinstance(existing_new, dict) else {}
+        merged.update(moved)
+        if merged:
+            data[new_k] = merged
+        fd, tmp = tempfile.mkstemp(prefix=".overrides-", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, abs_p)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        _cache.pop(p, None)
+        _cache.pop(abs_p, None)
+
+
 def effective_role(global_role: str, user: str, app_id: str, *, global_admin: bool, path: str | None = None) -> str:
     if global_admin:
         return "admin"
